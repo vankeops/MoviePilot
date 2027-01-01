@@ -1,0 +1,30 @@
+#!/bin/sh
+# 安装后处理：准备数据目录与权限
+# 重要：套件以 package 用户（moviepilot）运行，而 postinst 由 root 执行。
+#      若不 chown，首次启动时包用户无法写配置、数据库与日志，进程会立刻退出，
+#      表现为「能安装但无法启动」。
+PKG_NAME="moviepilot"
+PKG_USER="moviepilot"
+PKG_DIR="/var/packages/${PKG_NAME}/target"
+DATA_DIR="/var/packages/${PKG_NAME}/var"
+CONF_DIR="${DATA_DIR}/config"
+
+mkdir -p "${CONF_DIR}" "${CONF_DIR}/logs" "${CONF_DIR}/cache" "${CONF_DIR}/temp" "${DATA_DIR}/tmp"
+chmod 755 "${DATA_DIR}" "${CONF_DIR}" "${CONF_DIR}/logs" "${CONF_DIR}/cache" "${CONF_DIR}/temp" "${DATA_DIR}/tmp"
+
+if id "${PKG_USER}" >/dev/null 2>&1; then
+    chown -R "${PKG_USER}:${PKG_USER}" "${DATA_DIR}"
+else
+    echo "[moviepilot] 警告：用户 ${PKG_USER} 不存在，跳过 chown" >&2
+fi
+
+# 预置前端/运行时检查：包内已带，缺失说明打包不完整
+if [ ! -x "${PKG_DIR}/.venv/bin/python" ]; then
+    echo "[moviepilot] 警告：内置 Python 运行时缺失，套件可能无法启动，请检查打包产物" >&2
+fi
+if [ ! -d "${PKG_DIR}/public" ]; then
+    echo "[moviepilot] 警告：前端目录缺失，套件可能无法打开页面" >&2
+fi
+
+echo "[moviepilot] 安装完成：配置目录 ${CONF_DIR}，启动后访问 http://<NAS_IP>:3000 完成初始化"
+exit 0

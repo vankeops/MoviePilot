@@ -1,0 +1,106 @@
+#!/bin/sh
+# 群晖套件启动/停止/状态脚本（原生运行，不使用 Docker）
+# 参数：start | stop | status | restart
+#
+# 说明：以 package 用户（moviepilot）运行。后端与前端进程由官方 CLI 托管
+#      （python -m app.cli start / stop / status），本脚本只负责准备环境变量、
+#      校验存活，并在失败时把日志尾部打到 stderr，避免 DSM 只显示「启动失败」。
+
+PKG_NAME="moviepilot"
+PKG_USER="moviepilot"
+PKG_DIR="/var/packages/${PKG_NAME}/target"
+DATA_DIR="/var/packages/${PKG_NAME}/var"
+CONF_DIR="${DATA_DIR}/config"
+LOG_DIR="${CONF_DIR}/logs"
+TMP_DIR="${DATA_DIR}/tmp"
+PYTHON_BIN="${PKG_DIR}/.venv/bin/python"
+WEB_PORT=3000
+API_PORT=3001
+
+# 运行期环境：配置目录落在套件 var 下，前端与 Node 运行时随包分发
+export CONFIG_DIR="${CONF_DIR}"
+export NGINX_PORT="${WEB_PORT}"
+export PORT="${API_PORT}"
+export TZ="Asia/Shanghai"
+export HOME="${DATA_DIR}"
+export TMPDIR="${TMP_DIR}"
+export PYTHONUNBUFFERED=1
+export PYTHON_THREAD_INHERIT_CONTEXT=0
+
+prepare_dirs() {
+    mkdir -p "${CONF_DIR}" "${LOG_DIR}" "${TMP_DIR}" 2>/dev/null
+    # DSM 修复权限时会以 root 调用本脚本，顺手把属主纠正回来
+    if [ "$(id -u)" = "0" ] && id "${PKG_USER}" >/dev/null 2>&1; then
+        chown -R "${PKG_USER}:${PKG_USER}" "${DATA_DIR}"
+    fi
+}
+
+check_layout() {
+    if [ ! -x "${PYTHON_BIN}" ]; then
+        echo "[moviepilot] 启动失败：内置 Python 运行时缺失（${PYTHON_BIN}），请重新安装套件" >&2
+        return 1
+    fi
+    if [ ! -d "${PKG_DIR}/public" ]; then
+        echo "[moviepilot] 启动失败：前端目录缺失（${PKG_DIR}/public），请重新安装套件" >&2
+        return 1
+    fi
+    return 0
+}
+
+start_service() {
+    prepare_dirs
+    check_layout || return 1
+
+    # 已在运行则直接返回成功，避免 DSM 重复启动
+    if "${PYTHON_BIN}" -m app.cli status >/dev/null 2>&1; then
+        echo "[moviepilot] 已在运行"
+        return 0
+    fi
+
+    cd "${PKG_DIR}" || return 1
+    "${PYTHON_BIN}" -m app.cli start >> "${LOG_DIR}/package-start.log" 2>&1
+    rc=$?
+    if [ "${rc}" -ne 0 ]; then
+        echo "[moviepilot] 启动失败：CLI 返回 ${rc}，最近日志：" >&2
+        tail -n 30 "${LOG_DIR}/package-start.log" >&2 2>/dev/null
+        return 1
+    fi
+
+    # 等 5 秒确认进程没有立刻退出
+    sleep 5
+    if ! "${PYTHON_BIN}" -m app.cli status >/dev/null 2>&1; then
+        echo "[moviepilot] 启动失败：进程已退出，最近日志：" >&2
+        tail -n 40 "${LOG_DIR}/moviepilot.log" >&2 2>/dev/null
+        tail -n 20 "${LOG_DIR}/package-start.log" >&2 2>/dev/null
+        return 1
+    fi
+
+    echo "[moviepilot] 已启动，Web 端口 ${WEB_PORT}，API 端口 ${API_PORT}"
+    return 0
+}
+
+stop_service() {
+    cd "${PKG_DIR}" 2>/dev/null || true
+    if [ -x "${PYTHON_BIN}" ]; then
+        "${PYTHON_BIN}" -m app.cli stop >> "${LOG_DIR}/package-start.log" 2>&1
+    fi
+    # 兜底清理残留进程（按包目录精确匹配，避免误杀）
+    pkill -f "${PKG_DIR}/.venv/bin/python -m app.main" 2>/dev/null
+    pkill -f "${PKG_DIR}/.runtime/node/bin/node" 2>/dev/null
+    echo "[moviepilot] 已停止"
+    return 0
+}
+
+status_service() {
+    cd "${PKG_DIR}" 2>/dev/null || exit 1
+    "${PYTHON_BIN}" -m app.cli status >/dev/null 2>&1
+    exit $?
+}
+
+case "$1" in
+    start)   start_service; exit $? ;;
+    stop)    stop_service; exit $? ;;
+    status)  status_service ;;
+    restart) stop_service; sleep 2; start_service; exit $? ;;
+    *)       echo "用法: $0 {start|stop|status|restart}"; exit 1 ;;
+esac

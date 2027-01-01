@@ -1,0 +1,16 @@
+#!/bin/sh
+# 升级前处理：先停掉旧版本进程，避免 target 目录被替换时仍在运行
+PKG_NAME="moviepilot"
+PKG_DIR="/var/packages/${PKG_NAME}/target"
+PYTHON_BIN="${PKG_DIR}/.venv/bin/python"
+DATA_DIR="/var/packages/${PKG_NAME}/var"
+
+if [ -x "${PYTHON_BIN}" ]; then
+    cd "${PKG_DIR}" 2>/dev/null || true
+    CONFIG_DIR="${DATA_DIR}/config" "${PYTHON_BIN}" -m app.cli stop >/dev/null 2>&1
+fi
+pkill -f "${PKG_DIR}/.venv/bin/python -m app.main" 2>/dev/null
+pkill -f "${PKG_DIR}/.runtime/node/bin/node" 2>/dev/null
+
+echo "[moviepilot] 升级前已停止旧进程"
+exit 0

@@ -1,0 +1,18 @@
+#!/bin/sh
+# 卸载前处理：停止进程
+# 配置目录（/var/packages/moviepilot/var/config）默认保留，重新安装可复用数据；
+# 需要彻底清理时由用户在套件中心勾选删除数据，或在 SSH 中手工移除该目录。
+PKG_NAME="moviepilot"
+PKG_DIR="/var/packages/${PKG_NAME}/target"
+PYTHON_BIN="${PKG_DIR}/.venv/bin/python"
+DATA_DIR="/var/packages/${PKG_NAME}/var"
+
+if [ -x "${PYTHON_BIN}" ]; then
+    cd "${PKG_DIR}" 2>/dev/null || true
+    CONFIG_DIR="${DATA_DIR}/config" "${PYTHON_BIN}" -m app.cli stop >/dev/null 2>&1
+fi
+pkill -f "${PKG_DIR}/.venv/bin/python -m app.main" 2>/dev/null
+pkill -f "${PKG_DIR}/.runtime/node/bin/node" 2>/dev/null
+
+echo "[moviepilot] 卸载前已停止进程"
+exit 0

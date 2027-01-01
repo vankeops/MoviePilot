@@ -1,0 +1,72 @@
+name: Build Synology SPK
+
+# MoviePilot 群晖套件（原生打包，不依赖 Docker）
+# 产物：moviepilot_<arch>_v<version>.spk，版本号取自 version.py
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: '目标架构'
+        type: choice
+        options: [x86_64, armv8]
+        default: x86_64
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+concurrency:
+  group: spk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  spk:
+    runs-on: ubuntu-24.04
+    name: Synology SPK (${{ inputs.arch || 'x86_64' }})
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: '0.12.5'
+          enable-cache: true
+
+      - name: Checkout 站点资源
+        uses: actions/checkout@v4
+        with:
+          repository: jxxghp/MoviePilot-Resources
+          path: .resources
+          ref: main
+
+      - name: Build SPK
+        env:
+          ARCH: ${{ inputs.arch || 'x86_64' }}
+          RESOURCES_DIR: ${{ github.workspace }}/.resources
+          OUT_DIR: ${{ github.workspace }}/out
+        run: |
+          set -eux
+          chmod +x spk/build-spk.sh
+          ./spk/build-spk.sh
+
+      - name: 结构自检
+        run: |
+          set -eux
+          shopt -s nullglob
+          pkgs=(out/*.spk)
+          [ "${#pkgs[@]}" -gt 0 ] || { echo "没有生成 SPK"; exit 1; }
+          for pkg in "${pkgs[@]}"; do
+            magic=$(head -c 2 "$pkg" | od -An -tx1 | tr -d ' \n')
+            [ "$magic" != "1f8b" ] || { echo "$pkg 被 gzip 压缩"; exit 1; }
+            first=$(tar -tf "$pkg" | head -1)
+            [ "$first" = "INFO" ] || { echo "$pkg 首条目不是 INFO（$first）"; exit 1; }
+            ls -lh "$pkg"
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: synology-spk
+          path: out/*.spk
+          if-no-files-found: error

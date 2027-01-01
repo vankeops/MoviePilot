@@ -13,7 +13,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, List, Optional, Tuple, cast
 
 from sqlalchemy import delete as sqlalchemy_delete
-from sqlalchemy import func, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
@@ -21,7 +21,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
-from app.application.subscription.contract import SubscribeDeletionCandidate, SubscriptionIdentityConflictError
+from app.application.subscription.cards import SubscriptionCandidate
+from app.application.subscription.contract import (
+    SubscribeDeletionCandidate,
+    SubscriptionIdentityConflictError,
+    SubscriptionPageWindow,
+)
 from app.db.base import DbOper
 from app.db.models.subscribe import Subscribe, subscription_identity_key
 from app.db.oper.query import (
@@ -187,6 +192,70 @@ class SubscribeOper(DbOper):
     """
     订阅管理
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[List[Subscribe], int, dict[str | None, int]] | None:
+        """
+        在同一会话内按归属统计各类数量，只为目标页加载完整订阅记录。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        scope = []
+        if window.owner_identity is not None:
+            scope.append(Subscribe.owner_identity == window.owner_identity)
+        elif window.username:
+            scope.append(Subscribe.username == window.username)
+        filters = []
+        if window.media_type:
+            filters.append(Subscribe.type == window.media_type)
+        if window.status:
+            filters.append({
+                "active": Subscribe.state != "S",
+                "paused": Subscribe.state == "S",
+                "pending": Subscribe.state == "P",
+                "best_version": Subscribe.best_version != 0,
+            }[window.status])
+
+        # 宿主写入固定宽度的本地时间。含时区或旧格式的记录沿用原来的时间解析和排序逻辑。
+        date = func.coalesce(Subscribe.date, "")
+        unusual = (date != "") & ~date.like("____-__-__ __:__:__")
+        order = [date, Subscribe.id]
+        if window.sort_by == "last_update":
+            updated = func.coalesce(Subscribe.last_update, "")
+            unusual = unusual | ((updated != "") & ~updated.like("____-__-__ __:__:__"))
+            order.insert(0, updated)
+        elif window.sort_by == "lack_episode":
+            order.insert(0, func.coalesce(Subscribe.lack_episode, 0))
+        if not window.ascending:
+            order = [column.desc() for column in order]
+
+        async def read_page(session: AsyncSession) -> tuple[List[Subscribe], int, dict[str | None, int]] | None:
+            """
+            总分类数不受条件影响，匹配数与页面使用同一组条件。
+            """
+            matched = func.count().filter(*filters) if filters else func.count()
+            summary = await session.execute(
+                select(Subscribe.type, func.count(), matched, func.count().filter(*filters, unusual))
+                .where(*scope).group_by(Subscribe.type)
+            )
+            counts: dict[str | None, int] = {}
+            total = 0
+            for media_type, size, hits, legacy in summary:
+                if legacy:
+                    return None
+                counts[media_type] = size
+                total += hits
+            offset = (window.page - 1) * window.count
+            if offset >= total:
+                return [], total, counts
+            statement = (
+                select(Subscribe).where(*scope, *filters).order_by(*order).offset(offset).limit(window.count)
+            )
+            return await _async_subscription_rows(session, statement), total, counts
+
+        return await self._execute_async_query(read_page)
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
@@ -552,6 +621,36 @@ class SubscribeOper(DbOper):
         """
         return await self._execute_async_query(lambda session: Subscribe.async_get(session, sid))
 
+    async def async_card_subscriptions(
+        self, media_ids: set[str], titles: set[str], *, username: Optional[str], owner_identity: Optional[str],
+    ) -> list[SubscriptionCandidate]:
+        """
+        将可见范围下推到数据库，避免装载所有活动订阅及不参与匹配的配置、进度。
+
+        :param media_ids: 当前批次的原生标识和本地跨源别名
+        :param titles: 可用于影视回退的标题
+        :param username: 无稳定身份时兼容旧主体，管理员传 None
+        :param owner_identity: 已认证主体的稳定身份，空字符串拒绝查询
+        :return: 仅当前用户可见的轻量候选
+        """
+        if not media_ids and not titles:
+            return []
+        row = Subscribe
+        statement = select(
+            row.media_source, row.media_id, row.name, row.year, row.type, row.season,
+            row.music_type, row.episode_group, row.best_version, row.best_version_full,
+        ).where(or_(row.media_id.in_(media_ids), row.name.in_(titles))).order_by(row.id)
+        if owner_identity is not None:
+            if not owner_identity:
+                return []
+            statement = statement.where(row.owner_identity == owner_identity)
+        elif username is not None:
+            if not username:
+                return []
+            statement = statement.where(row.owner_identity.is_(None), row.username == username)
+        rows = await self._execute_async_query(lambda session: session.execute(statement))
+        return [SubscriptionCandidate(*candidate) for candidate in rows]
+
     async def async_list_by_media_identity(
         self,
         media_source: MediaSource,
@@ -793,6 +892,28 @@ class SubscribeOper(DbOper):
                 lambda session: _async_subscription_rows(session, statement)
             ),
         )
+
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        criterion = (Subscribe.owner_identity == owner_identity if owner_identity is not None
+                     else Subscribe.username == username)
+
+        async def read_ids(session: AsyncSession) -> set[int]:
+            """
+            只取主键列，避免活动轮询装载完整订阅配置。
+
+            :param session: 当前读会话
+            :return: 去重后的主键
+            """
+            return set(await session.scalars(select(Subscribe.id).where(criterion)))
+
+        return await self._execute_async_query(read_ids)
 
     async def async_count(
         self,

@@ -8,10 +8,10 @@ import mimetypes
 import re
 import socket
 import threading
-from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from collections.abc import Iterable, Mapping
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import anyio
@@ -21,9 +21,15 @@ from fastapi.responses import StreamingResponse
 from starlette.types import Receive, Scope, Send
 
 from app.adapters.network.http import HttpTlsError, RequestUtils
+from app.domain.mediafiles import _AUDIO_EXTENSIONS as _AUDIO_EXTENSIONS
+from app.domain.mediafiles import _is_audio_path as _is_audio_path
+from app.domain.mediafiles import _is_matching_subtitle as _is_matching_subtitle
 from app.runtime.settings import get_runtime_setting
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.mediaserver import MediaServerSubtitleTrack as _SchemaMediaServerSubtitleTrack
+
+if TYPE_CHECKING:
+    from app.adapters.system.readonlystorage import ReadStorage
 
 _STREAM_CHUNK_SIZE = 256 * 1024
 _AUDIO_STREAM_CHUNK_SIZE = 64 * 1024
@@ -40,13 +46,25 @@ _VIDEO_EXTENSIONS = frozenset(
         ".mpeg", ".mpg", ".mts", ".mxf", ".ogv", ".ts", ".vob", ".webm", ".wmv",
     }
 )
-_AUDIO_EXTENSIONS = frozenset(
-    {
-        ".aac", ".ac3", ".aif", ".aifc", ".aiff", ".alac", ".amr", ".ape", ".caf", ".dff",
-        ".dsf", ".flac", ".m4a", ".m4b", ".m4p", ".mid", ".midi", ".mka", ".mp3", ".mpc",
-        ".oga", ".ogg", ".opus", ".pcm", ".tak", ".tta", ".wav", ".wma", ".wv",
-    }
-)
+# 显式补齐常见视频容器 MIME，避免精简容器镜像缺少 /etc/mime.types 时返回 video/matroska 或 octet-stream
+_VIDEO_MIME_TYPES = {
+    ".3gp": "video/3gpp",
+    ".asf": "video/x-ms-asf",
+    ".avi": "video/x-msvideo",
+    ".flv": "video/x-flv",
+    ".m2ts": "video/mp2t",
+    ".m4v": "video/mp4",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".mp4": "video/mp4",
+    ".mpeg": "video/mpeg",
+    ".mpg": "video/mpeg",
+    ".mts": "video/mp2t",
+    ".ogv": "video/ogg",
+    ".ts": "video/mp2t",
+    ".webm": "video/webm",
+    ".wmv": "video/x-ms-wmv",
+}
 _AUDIO_MIME_TYPES = {
     ".aac": "audio/aac",
     ".ac3": "audio/ac3",
@@ -476,6 +494,14 @@ def _resolve_strm_source(path: Path, configured_hosts: set[str]) -> tuple[str, P
     except OSError:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="STRM 文件不可读取") from None
 
+    kind, source = resolve_strm_text(path, content, configured_hosts)
+    if kind == "file" and (not isinstance(source, Path) or not source.is_file()):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="STRM 指向的媒体文件不存在")
+    return kind, source
+
+
+def resolve_strm_text(path: Path, content: str, configured_hosts: set[str]) -> tuple[str, Path | str]:
+    """仅解析 STRM 内容和相对目标，由各存储在自己的授权目录内核验文件。"""
     target = _extract_strm_target_line(content)
     if not target:
         raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="STRM 文件内容无效")
@@ -488,8 +514,6 @@ def _resolve_strm_source(path: Path, configured_hosts: set[str]) -> tuple[str, P
     source_path = Path(source)
     if not source_path.is_absolute():
         source_path = path.parent / source_path
-    if not source_path.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="STRM 指向的媒体文件不存在")
     return "file", source_path
 
 
@@ -504,37 +528,12 @@ def _stream_source(path: Path, configured_hosts: set[str]) -> tuple[str, Path | 
     return _resolve_strm_source(path, configured_hosts) if path.suffix.casefold() == ".strm" else ("file", path)
 
 
-def _is_matching_subtitle(video_path: Path, subtitle_path: Path) -> bool:
-    """
-    判断字幕是否与视频使用相同的基础文件名。
-
-    :param video_path: 视频或 STRM 文件路径
-    :param subtitle_path: 候选字幕文件路径
-    :return: 字幕名与视频名完全相同或仅附加语言/标记时返回 True
-    """
-    video_stem = video_path.stem.casefold()
-    subtitle_stem = subtitle_path.stem.casefold()
-    if subtitle_stem == video_stem:
-        return True
-    if not subtitle_stem.startswith(video_stem):
-        return False
-    suffix = subtitle_stem[len(video_stem) :]
-    if not suffix or suffix[0] not in "._-":
-        return False
-    parts = re.split(r"[._-]+", suffix[1:])
-    flags = {"cc", "forced", "hi", "sdh"}
-    return bool(
-        parts
-        and (re.fullmatch(r"[a-z]{2,3}", parts[0]) or parts[0] in flags)
-        and all(re.fullmatch(r"[a-z0-9]{2,8}", part) for part in parts[1:])
-    )
-
-
 def _subtitle_tracks(
     item_id: str,
     video_path: Path,
     request: Request,
     server: Optional[str] = None,
+    *, storage_candidates: Optional[list[Path]] = None,
 ) -> list[_SchemaMediaServerSubtitleTrack]:
     """
     枚举视频同目录中名称匹配的常见外挂字幕。
@@ -543,18 +542,21 @@ def _subtitle_tracks(
     :param video_path: 视频或 STRM 文件路径
     :param request: 用于生成当前实例字幕流地址的请求
     :param server: 可选媒体服务器配置名，避免同一条目标识跨服务器冲突
+    :param storage_candidates: 非本机存储的已核验同目录文件清单
     :return: 已校验的外挂字幕清单
     """
     try:
-        candidates = sorted(video_path.parent.iterdir(), key=lambda candidate: candidate.name.casefold())
+        candidates = sorted(storage_candidates if storage_candidates is not None else video_path.parent.iterdir(),
+                            key=lambda candidate: candidate.name.casefold())
     except OSError:
         return []
     tracks = []
     for candidate in candidates:
         if (
             candidate.suffix.casefold() not in _SUBTITLE_EXTENSIONS
-            or not candidate.is_file()
-            or not _is_sidecar_in_media_directory(video_path, candidate)
+            or candidate.parent != video_path.parent
+            or (storage_candidates is None and (not candidate.is_file()
+                or not _is_sidecar_in_media_directory(video_path, candidate)))
             or not _is_matching_subtitle(video_path, candidate)
         ):
             continue
@@ -631,16 +633,6 @@ def _find_lyrics_path(audio_path: Path) -> Optional[Path]:
         ):
             return candidate
     return None
-
-
-def _is_audio_path(path: Path) -> bool:
-    """
-    根据媒体条目的扩展名判断其是否属于受支持的本地音频格式。
-
-    :param path: 媒体或 STRM 文件路径
-    :return: 扩展名属于音频集合时返回 True
-    """
-    return path.suffix.casefold() in _AUDIO_EXTENSIONS
 
 
 def _parse_range_header(range_header: Optional[str], size: int) -> tuple[int, int, int]:
@@ -767,7 +759,20 @@ def _seekable_stream_response(
     - 音频文件显式返回 IANA MIME 并采用 64KB 分片，便于移动端播放器边缓冲边播放；
     - 支持 `HEAD` 元数据/Range 探测请求。
     """
-    close_stream = _make_once_closer(stream.close)
+    io_lock = threading.Lock()
+    closed = False
+
+    def close_stream() -> None:
+        """
+        在句柄锁保护下幂等关闭底层流，避免断开清理与工作线程的在途读取并发重入。
+        """
+        nonlocal closed
+        with io_lock:
+            if closed:
+                return
+            closed = True
+            stream.close()
+
     try:
         start, end, response_status = _parse_range_header(range_header, size)
     except HTTPException:
@@ -786,6 +791,7 @@ def _seekable_stream_response(
     content_type = (
         _SUBTITLE_MIME_TYPES.get(suffix)
         or _AUDIO_MIME_TYPES.get(suffix)
+        or _VIDEO_MIME_TYPES.get(suffix)
         or mimetypes.guess_type(filename)[0]
     )
     chunk_size = _AUDIO_STREAM_CHUNK_SIZE if suffix in _AUDIO_EXTENSIONS else _STREAM_CHUNK_SIZE
@@ -805,9 +811,15 @@ def _seekable_stream_response(
         """
         remaining = length
         try:
-            stream.seek(start)
+            with io_lock:
+                if closed:
+                    return
+                stream.seek(start)
             while remaining > 0:
-                chunk = stream.read(min(chunk_size, remaining))
+                with io_lock:
+                    if closed:
+                        break
+                    chunk = stream.read(min(chunk_size, remaining))
                 if not chunk:
                     break
                 remaining -= len(chunk)
@@ -948,6 +960,7 @@ def _enter_upstream_hop(
     configured_hosts: set[str],
     client: RequestUtils,
     insecure_client: Optional[RequestUtils],
+    read_timeout: int,
 ) -> tuple[Any, AbstractContextManager[Any], RequestUtils, Optional[RequestUtils]]:
     """
     打开单跳上游流；若目标属于管理员显式配置的主机且发生 TLS 证书错误，允许单跳回退至非严格证书校验。
@@ -956,7 +969,7 @@ def _enter_upstream_hop(
         current_url,
         headers=headers,
         allow_redirects=False,
-        timeout=(10, 90),
+        timeout=(10, read_timeout),
         raise_exception=True,
     )
     try:
@@ -972,7 +985,7 @@ def _enter_upstream_hop(
         current_url,
         headers=headers,
         allow_redirects=False,
-        timeout=(10, 90),
+        timeout=(10, read_timeout),
         raise_exception=True,
     )
     try:
@@ -1002,6 +1015,8 @@ def _open_upstream_stream(
     range_header: Optional[str],
     configured_hosts: set[str],
     extra_headers: Optional[dict[str, str]] = None,
+    *,
+    read_timeout: int = 90,
 ) -> tuple[Any, AbstractContextManager[Any], RequestUtils]:
     """
     打开媒体服务器或 STRM 上游流，并逐跳验证重定向地址。
@@ -1013,6 +1028,7 @@ def _open_upstream_stream(
     :param range_header: 客户端 Range 请求头
     :param configured_hosts: 管理员明确配置的媒体服务器与存储主机名
     :param extra_headers: 可选上游请求头（同源保留全部，跨源仅保留白名单非敏感头）
+    :param read_timeout: 单次上游读取超时秒数，短时转码任务使用较短等待
     :return: 上游响应、负责关闭响应的上下文和 HTTP 客户端
     :raises HTTPException: 上游不可用、目标不安全或重定向次数超限时
     """
@@ -1034,6 +1050,7 @@ def _open_upstream_stream(
                 configured_hosts,
                 client,
                 insecure_client,
+                read_timeout,
             )
             if response is None:
                 context.__exit__(None, None, None)
@@ -1053,6 +1070,95 @@ def _open_upstream_stream(
         if insecure_client is not None:
             insecure_client.close()
         raise
+
+
+def upstream_media_ranges(
+    url: str, configured_hosts: set[str], headers: Optional[dict[str, str]],
+) -> Callable[[str], AbstractContextManager[tuple[int, int, int, Iterable[bytes]]]]:
+    """
+    通过已有媒体代理逐跳校验地址并隔离凭据，FFmpeg 只能对这一条流做单段定位。
+
+    :param url: 当前版本经校验的原始流地址
+    :param configured_hosts: 配置允许的媒体服务器及存储主机
+    :param headers: 仅可随同源请求发送的上游会话头
+    :return: 仅绑定当前已授权原画的按范围读取操作
+    """
+
+    @contextmanager
+    def open_range(header: str) -> Iterator[tuple[int, int, int, Iterable[bytes]]]:
+        """
+        拒绝整片响应、未知长度或未按范围返回的内容，定位中断也关闭上游连接。
+
+        :param header: 已验证语法的定位范围
+        :yields: 上游返回的范围、文件大小与按需读取的数据块
+        """
+        try:
+            upstream, context, client = _open_upstream_stream(url, header, configured_hosts, headers, read_timeout=10)
+        except HTTPException as exc:
+            raise OSError("媒体源不可用") from exc
+        try:
+            bounds = re.fullmatch(r"bytes ([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19})",
+                                  upstream.headers.get("Content-Range", ""))
+            if upstream.status_code != 206 or not bounds:
+                raise OSError("媒体源不支持按范围读取")
+            start, end, size = map(int, bounds.groups())
+            yield start, end, size, upstream.iter_content(chunk_size=_STREAM_CHUNK_SIZE)
+        finally:
+            try:
+                context.__exit__(None, None, None)
+            finally:
+                client.close()
+
+    return open_range
+
+
+def storage_stream_response(
+    reader: "ReadStorage", item: _SchemaFileItem, range_header: Optional[str], *, head_only: bool,
+    hosts: Callable[[], set[str]], client_user_agent: Optional[str] = None,
+    proxy: Callable[..., StreamingResponse],
+) -> StreamingResponse:
+    """文件管理与本地媒体库共用按需签链、上游请求头和可定位句柄的 Range 响应。"""
+    direct = reader.get_file_stream_url(item)
+    if direct:
+        url, headers = direct
+        return proxy(url, range_header, hosts(), extra_headers=_merge_stream_user_agent(headers or None, client_user_agent),
+                     head_only=head_only)
+    opened = reader.open_file_stream(item)
+    if opened:
+        handle, size = opened
+        return _seekable_stream_response(handle, size, item.name or Path(item.path or "media").name, range_header,
+                                         head_only=head_only)
+    raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail="该存储暂不支持在线流式播放")
+
+
+def read_stream_bytes(url: str, headers: dict[str, str], hosts: set[str], limit: int) -> bytes:
+    """
+    通过媒体代理的地址与重定向检查有界读取存储附属文件，超限或不完整时不返回部分内容。
+
+    :param url: 存储临时签发的文件地址
+    :param headers: 当前提供方要求的取流请求头
+    :param hosts: 已配置的存储主机
+    :param limit: 可接受的最大字节数
+    :return: 完整的小文件内容
+    """
+    try:
+        upstream, context, client = _open_upstream_stream(url, None, hosts, extra_headers=headers)
+        try:
+            if upstream.status_code != 200:
+                raise OSError("存储附属文件不可用")
+            data = bytearray()
+            for chunk in upstream.iter_content(chunk_size=65536):
+                if len(data) + len(chunk) > limit:
+                    raise ValueError("附属文件超过读取上限")
+                data.extend(chunk)
+            return bytes(data)
+        finally:
+            try:
+                context.__exit__(None, None, None)
+            finally:
+                client.close()
+    except HTTPException as exc:
+        raise OSError("无法读取存储附属文件") from exc
 
 
 def _remote_stream_response(

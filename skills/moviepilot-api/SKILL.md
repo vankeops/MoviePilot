@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 88
+version: 93
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -24,23 +24,24 @@ allowed-api-operations: >-
   search.results filter.builtin filter.custom filter.groups filter.custom.add filter.custom.update
   filter.custom.delete filter.group.add filter.group.update filter.group.delete plugin.data
   config.system.list config.system.describe config.system.get config.system.update slash.run
-  music.recognize music.explore music.album.get music.album.related music.artist.get
-  music.artist.albums music.artist.related music.cache.get music.cache.delete music.cache.clear
-  system.versions system.update.status system.update.check system.update.download system.restart
-  system.update.install system.upgrade.dev dashboard.media.statistics dashboard.storage
-  dashboard.processes dashboard.system dashboard.downloader scheduler.progress
-  dashboard.transfer.statistics dashboard.cpu dashboard.memory dashboard.network media.sources
-  media.recognize_file media.cache.get media.cache.delete media.cache.clear
-  media.classification.fields media.classification.policy.get media.classification.policy.validate
-  media.classification.policy.preview media.classification.policy.impact
-  media.classification.policy.history media.classification.policy.update
-  media.classification.policy.rollback media.episode_groups media.episode_group.seasons
-  media.seasons search.title search.recommend subtitle.search.title subtitle.search.media site.add
-  site.delete site.auth.options site.authenticate site.cookiecloud.sync site.cookie.set site.reset
-  site.priorities.update site.userdata.refresh site.userdata.latest site.category site.resource
-  site.searchable site.rss site.statistics site.statistic site.mapping site.supporting
-  subscription.get subscription.find subscription.delete_by_media subscription.status.update
-  subscription.reset subscription.search_all subscription.refresh subscription.metadata.refresh
+  filter.draft filter.draft.check filter.draft.save music.recognize music.explore music.album.get
+  music.album.related music.artist.get music.artist.albums music.artist.related music.cache.get
+  music.cache.delete music.cache.clear system.versions system.update.status system.update.check
+  system.update.download system.restart system.update.install system.upgrade.dev
+  dashboard.media.statistics dashboard.storage dashboard.processes dashboard.system
+  dashboard.downloader scheduler.progress dashboard.transfer.statistics dashboard.cpu
+  dashboard.memory dashboard.network media.sources media.recognize_file media.cache.get
+  media.cache.delete media.cache.clear media.classification.fields media.classification.policy.get
+  media.classification.policy.validate media.classification.policy.preview
+  media.classification.policy.impact media.classification.policy.history
+  media.classification.policy.update media.classification.policy.rollback media.episode_groups
+  media.episode_group.seasons media.seasons search.title search.recommend subtitle.search.title
+  subtitle.search.media site.add site.delete site.auth.options site.authenticate
+  site.cookiecloud.sync site.cookie.set site.reset site.priorities.update site.userdata.refresh
+  site.userdata.latest site.category site.resource site.searchable site.rss site.statistics
+  site.statistic site.mapping site.supporting subscription.get subscription.find
+  subscription.delete_by_media subscription.status.update subscription.reset
+  subscription.search_all subscription.refresh subscription.metadata.refresh
   subscription.history.delete subscription.user.list subscription.files
   subscription.execution.list subscription.execution.get subscription.execution.cancel
   subscription.share subscription.share.delete subscription.fork subscription.follow.list
@@ -70,6 +71,37 @@ allowed-api-operations: >-
 `subscription.popular` and `subscription.shares` apply the instance's
 `TMDB_IMAGE_DOMAIN` to TMDB posters and backdrops while preserving image sizes
 and paths. Other providers keep their original URLs. Use the returned image URLs directly.
+
+For artwork preferences, read `ScrapingArtwork` with `config.system.get` first.
+A registered setting can have a null initial value. Use `config.system.update`
+with its `expected_revision` and preserve other preferences. The `sources` object
+accepts `themoviedb` or `fanart` for movie and TV poster, backdrop and logo keys
+and `season_poster`. Omitted keys use module order. A missing candidate falls
+back to other active modules. Read capabilities from `definition.value_schema.properties`.
+For `names`, send only arrays of the allowed stems
+for each key. Nonempty arrays specify every output name in order and override
+`SCRAP_IMAGE_ALIAS`. Use `["source"]` alone where supported for one provider name.
+`video` expands to the video stem and `video-*` adds a suffix. Omitted names
+follow the alias setting. The optional `season_locations` object accepts
+`season_poster`, `season_banner`, `season_thumb`, and `season_backdrop`, each with
+a nonempty array of `season`, `root`, or both. Explicit locations override
+`SCRAP_SEASON_IMAGE_TO_ROOT` for that type. Omitted locations preserve its global
+default. Season names allow fixed stems only, with no `source`. Root names use
+`season01-` or `season-specials-`; root posters always use `poster`, while local
+posters may use `poster`, `folder`, and `cover`. Both locations share selected
+`thumb`/`landscape`, `backdrop`/`fanart`, or `banner` names. Missing-only writes
+check each selected directory and name independently. The optional `preferences` object filters
+existing movie and series candidates with `poster_resolution` (`default` or `high`),
+`backdrop_resolution` (`default`, `1080p` or `4k`) and `textless_backdrop` (boolean,
+default false). A shallow merge replaces each submitted object.
+Built-in season providers supply posters, banners, and thumbnails. Use
+`season_backdrop` when an extension supplies season `backdrop` or `fanart` images.
+Omitted names preserve one source-named root copy; explicit arrays generate
+each selected name in both locations. The UI's default-settings choice deletes
+the corresponding names key.
+Use `ScrapingSwitchs` for write policies. A unified thumbnail policy must compare
+and update both `thumb` and `landscape` keys independently, including when
+their legacy values differ. Reload after a revision conflict.
 
 When `config.system.update` changes `NotificationTemplates`, pass the `revision`
 returned by the read as `expected_revision`. The value remains one mapping of
@@ -316,9 +348,9 @@ the requested `save_path` applies. Existing tasks are not reclassified or moved.
 
 This file is intentionally kept as the routing and execution guide. Detailed
 operation contracts live in the linked category files under `api/`; load only
-the one category file needed for the selected operation. The subscription
-activity REST route is documented in `api/subscription.md`, but it does not add
-an Agent or MCP operation. Do not load every category file by default.
+the one category file needed for the selected operation. The REST-only subscription
+activity routes and optional per-resource priority checks are documented in
+`api/subscription.md`. Do not load every category file by default.
 
 Never provide a URL, method, authentication header, API key, or access token.
 Never fall back to a retired tool name or `moviepilot tool` MCP command. If an
@@ -465,6 +497,10 @@ The UI resolves missing links through the admin REST endpoint
 `GET /api/v1/plugin/readme/{plugin_id}?repo_url=...`, which returns `url` or null
 without installing the plugin. This endpoint does not add an Agent operation.
 
+The administrator UI uses GET /api/v1/plugin/market/page for paged display.
+It returns items, total, revision, stale and first-page options. Restart at page one
+when the revision changes. Keep using plugin.market for the existing MCP operation.
+
 For installed plugins with a bound source, `plugin.market` only lists an update
 when that repository has a newer version. A higher version in another repository
 does not trigger `has_update`. Use `plugin.source.options` to inspect alternative
@@ -550,7 +586,13 @@ Call the gateway with this shape:
 Disabled recommendations return `disabled` immediately. `force=true` takes precedence over
 the read-only flag and loads candidates to start a new task.
 The browser endpoints `/media/status` and `/subscribe/calendar` are outside the Agent
-operation catalog; do not invent gateway calls for them.
+operation catalog. Do not invent gateway calls for them. Card status uses only local
+library records, visible subscriptions and locally cached mappings. A missing card match
+does not rule out a cross-source match in an explicit subscription lookup.
+
+The browser's optional `blocks` query on `/subscribe/page` and `poster_width` on
+local `/mediaserver/chapter-image` URLs do not add Agent operations or change their
+authorization. Use the declared fields of the selected operation.
 
 Select the operation for the task first, then send only fields declared by that operation. Common verification contracts are:
 
@@ -605,6 +647,12 @@ token exchange downloads retain their existing credential rules.
   overwrite policy only updates reliably aligned tracks. An aligned count does
   not prove every tag changed. For concurrent custom-filter changes, re-read
   the rules and confirm the intended change before retrying a conflict.
+- For `filter.draft.check`, list final group names in execution order in the optional
+  `check_groups` field to simulate combined filtering. The resulting `warnings` are
+  advisory. Submit only the draft and its revision to `filter.draft.save`. Both
+  operations may report `rule_pattern_shadowed` when an earlier tier covers all
+  matches of a later custom pattern, or `rule_logic_shadowed` when one or more
+  earlier tiers cover every logical branch of a later tier.
 - Respect an explicit `execution_outcome`: `pending` is accepted but unfinished,
   `unknown` means a write may have happened, and `replayed` means this call did
   not execute; `previous_status` describes the earlier receipt. Do not repeat an
@@ -638,6 +686,17 @@ token exchange downloads retain their existing credential rules.
 - Servarr duplicate series additions return the real existing subscription ID. If a cancelled search loses its executor, lease expiry settles the cancellation and permits a new search.
 - Workflow recovery retries failed nodes and nodes skipped because of failed dependencies while retaining successful node results. Editing a paused workflow keeps its timer disabled; Cron uses the host scheduler timezone.
 - Workflow updates require `expected_definition_revision` from the latest `workflow.get`. A stale version returns `409`; reread and reconcile the draft before retrying. Updates only replace submitted definition fields and preserve omitted definition and runtime state.
+
+## Testing A Saved Filter Group
+
+For `filter.test`, send `trace=true` in `query` to inspect a saved group through the same
+`filter_torrents` call used for subscription matching. Read `data.matched` and `data.priority`
+for the result. Each entry in `data.levels` reports the expression, status, reason, and rule
+IDs evaluated by Rust or Python during that call. Older Rust extensions, independent
+plugin results, or changes to the inputs by plugins can leave `data.levels` empty or absent.
+With `trace=true`, a plugin match without a priority returns `matched=true` and `priority=null`.
+The test can succeed with no match. An inapplicable group skips every level. The test
+resource uses the supplied title and subtitle with default values for other torrent fields.
 
 ## Collection Counts And Pagination
 

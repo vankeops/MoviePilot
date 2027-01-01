@@ -12,6 +12,7 @@ from typing import Any, Callable, Optional
 
 from app.application.messaging.message import MessageHelper
 from app.application.scheduling import (  # noqa: E402
+    LOCAL_LIBRARY_JOB,
     JobExecutionState,
 )
 from app.runtime.correlation import call_with_correlation, get_correlation_id
@@ -209,7 +210,11 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                     coro_factory(),
                     timeout_seconds=job.get("timeout_seconds"),
                 )
-            error = self._get_result_error(result)
+            try:
+                error = self._get_result_error(result)
+            finally:
+                # 收尾可能仍要等待进度写入，不持有已经消费的业务结果。
+                del result
             success = error is None
         except asyncio.TimeoutError as err:
             success = False
@@ -281,6 +286,7 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                     def _finish_cancelled_before_start(
                         submitted: asyncio.Future[Any],
                     ) -> None:
+                        """在协程首次执行前被取消时，归还对应代际的任务所有权。"""
                         if submitted.cancelled() and not started.is_set():
                             self._finish_unsubmitted_job(
                                 job_id=job_id,
@@ -355,8 +361,9 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                 p.join()
             else:
                 # 普通函数
-                result = invoke_background(job, self._accepting_submissions, func, *args, **kwargs)
-                error = self._get_result_error(result)
+                error = self._get_result_error(
+                    invoke_background(job, self._accepting_submissions, func, *args, **kwargs)
+                )
                 success = error is None
         except Exception as e:
             success = False
@@ -450,6 +457,8 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                 # 下次运行时间
                 next_run = TimerUtils.time_difference(job.next_run_time)
                 progress = self.get_progress(job_id)
+                if job_id == LOCAL_LIBRARY_JOB and progress and progress.enable:
+                    status = "正在运行"
                 schedulers.append(
                     _SchemaScheduleInfo(
                         id=job_id,
@@ -477,7 +486,9 @@ class SchedulerExecutionOwner(_SchedulerOwnerBase):
                         id=job_id,
                         name=service.get("name"),
                         provider=service.get("provider_name", "[系统]"),
-                        status=("正在运行" if self._is_job_active(job_id) else "等待"),
+                        status="正在运行" if self._is_job_active(job_id) or (
+                            job_id == LOCAL_LIBRARY_JOB and progress and progress.enable
+                        ) else "等待",
                         execution_group=service.get("execution_group", "default"),
                         progress=progress.value if progress else 0,
                         progress_text=progress.text if progress else None,

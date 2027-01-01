@@ -39,6 +39,11 @@ def _prepare_direct_execution_import_path() -> None:
 
 _prepare_direct_execution_import_path()
 
+if __name__ == "__main__" and sys.argv[1:] == ["--worker"]:
+    from app.startup.composition.workers.entry import worker_main
+
+    raise SystemExit(worker_main())
+
 import signal
 import threading
 from pathlib import Path
@@ -47,7 +52,6 @@ from typing import Optional
 
 import setproctitle
 import uvicorn as uvicorn
-from PIL import Image
 from uvicorn import Config
 
 from app.adapters.system.host import SystemUtils
@@ -164,7 +168,7 @@ def request_shutdown() -> None:
 
 def start_tray() -> None:
     """
-    启动托盘图标
+    仅在 Windows 打包版中加载托盘依赖并启动图标。
     """
 
     if not SystemUtils.is_frozen():
@@ -187,7 +191,9 @@ def start_tray() -> None:
         request_shutdown()
         TrayIcon.stop()
 
-    import pystray
+    # 非 Windows 环境不安装此依赖，保留显式导入供打包工具识别。
+    import pystray  # pylint: disable=import-error
+    from PIL import Image
 
     TrayIcon = pystray.Icon(
         get_runtime_setting('PROJECT_NAME'),

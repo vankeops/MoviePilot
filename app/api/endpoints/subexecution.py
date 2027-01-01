@@ -13,7 +13,10 @@ from starlette.responses import Response, StreamingResponse
 
 from app.adapters.web.security.access import verify_resource_token
 from app.api.context import get_host_runtime
-from app.api.dependencies.auth import get_current_active_user_async
+from app.api.dependencies.auth import (
+    get_current_active_user_async,
+    require_web_operation_async,
+)
 from app.api.dependencies.subscription import (
     get_subscription_execution_status_service,
     get_subscription_query_service,
@@ -142,12 +145,15 @@ async def _accessible_subscription_ids(
     current_user: ApiPrincipal,
 ) -> Optional[set[int]]:
     """
-    返回普通用户可访问订阅 ID；超级用户以 None 表示不限制。
+    只读取当前账号的订阅编号，保留管理员不限制范围的语义。
+
+    :param query: 请求内的订阅查询服务
+    :param current_user: 当前已认证账号
+    :return: 成员授权编号集合，管理员返回 None
     """
     if current_user.is_superuser:
         return None
-    subscribes = await query.list_public(current_user.name, **_owner_scope(current_user))
-    return {item.id for item in subscribes if item.id is not None}
+    return await query.owned_ids(current_user.name, **_owner_scope(current_user))
 
 
 @router.get(
@@ -159,7 +165,7 @@ async def list_subscription_execution_batches(
     limit: int = 10,
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.execution.list")),
 ) -> Any:
     """
     返回当前用户完整可见的最近搜索批次。
@@ -181,7 +187,7 @@ async def get_subscription_execution_batch(
     batch_id: str,
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.execution.get")),
 ) -> Any:
     """
     按稳定 ID 返回当前用户可访问的搜索批次。
@@ -205,7 +211,7 @@ async def cancel_subscription_execution_batch(
     batch_id: str,
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.execution.cancel")),
 ) -> Any:
     """
     在权限校验后请求取消尚未越过下载副作用边界的任务。

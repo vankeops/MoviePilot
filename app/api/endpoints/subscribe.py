@@ -2,19 +2,20 @@
 提供订阅查询、创建、修改和控制接口。
 """
 
+import hashlib
 from datetime import date
 from functools import partial
-from typing import Annotated, Any, List, Optional, TypedDict
+from typing import Annotated, Any, List, Optional, TypedDict, cast
 
 import cn2an
 from fastapi import Depends, Header, HTTPException, Query, Request, Response, Security
+from pydantic import TypeAdapter
 
 from app.adapters.external.server import MoviePilotServerHelper
 from app.adapters.web.security.access import (
     oauth2_scheme_manual_error,
     validate_api_credential_identity,
     verify_apitoken,
-    verify_token,
 )
 from app.api.context import (
     get_background_task_registry,
@@ -24,9 +25,13 @@ from app.api.context import (
 from app.api.dependencies.auth import (
     get_current_active_manage_user_async,
     get_current_active_superuser_async,
-    get_current_active_user,
-    get_current_active_user_async,
+    require_operation_token,
+    require_subscribe_operation,
+    require_web_operation,
+    require_web_operation_async,
+    require_web_permission,
 )
+from app.api.dependencies.locallibrary import member_token
 from app.api.dependencies.subscription import (
     get_delete_subscribe_command,
     get_delete_subscriptions_by_identity_command,
@@ -61,7 +66,9 @@ from app.application.configuration import (
     get_chain_runtime_config_snapshot,
     get_configured_system_config,
 )
+from app.application.mediaserver import media_library_scope
 from app.application.security.authorization import get_channel_authorization
+from app.application.security.userconfig import get_configured_user_configuration
 from app.application.subscription.contract import (
     SubscriptionIdentity,
     SubscriptionIdentityConflictError,
@@ -83,7 +90,11 @@ from app.application.subscription.ownership import (
     SubscriptionOwnerAccount,
     SubscriptionRecordKind,
 )
-from app.application.subscription.query import SubscriptionQueryService
+from app.application.subscription.query import (
+    SubscriptionQueryService,
+    normalize_subscribe_media_type,
+    normalize_subscribe_sort_by,
+)
 from app.application.subscription.status import SubscriptionExecutionStatusService
 from app.chain.subscribe.calendar import SubscribeCalendarChain
 from app.chain.subscribe.facade import SubscribeChain
@@ -100,6 +111,7 @@ from app.schemas.response import Response as _SchemaResponse
 from app.schemas.subscribe import SubscrbieInfo as _SchemaSubscrbieInfo
 from app.schemas.subscribe import Subscribe as _SchemaSubscribe
 from app.schemas.subscribe import SubscribeDeletionResult as _SchemaSubscribeDeletionResult
+from app.schemas.subscribe import SubscribePage as _SchemaSubscribePage
 from app.schemas.subscribe import SubscribeShare as _SchemaSubscribeShare
 from app.schemas.subscribe import SubscribeShareStatistics as _SchemaSubscribeShareStatistics
 from app.schemas.subscribe import SubscriptionExecutionStatus as _SchemaSubscriptionExecutionStatus
@@ -240,6 +252,53 @@ def matches_subscribe_music_type(
     return subscribe_music_type == music_type or (music_type == MUSIC_ENTITY_RECORDING and subscribe_music_type is None)
 
 
+_SUBSCRIBE_ORDER_CONFIG_KEYS: dict[str, str] = {
+    MediaType.MOVIE.value: "SubscribeMovieOrder",
+    MediaType.TV.value: "SubscribeTvOrder",
+    MediaType.MUSIC.value: "SubscribeMusicOrder",
+}
+
+
+async def _load_custom_subscribe_order_ids(
+    username: Optional[str],
+    mtype: Optional[str],
+) -> list[int]:
+    """
+    从当前用户的个性化配置中读取自定义订阅排序 ID 列表。
+
+    :param username: 当前登录用户名
+    :param mtype: 可选媒体类型筛选；为空时合并剧集、电影和音乐三类顺序配置
+    :return: 按配置顺序去重后的订阅 ID 列表
+    """
+    if not username:
+        return []
+    normalized_type = normalize_subscribe_media_type(mtype)
+    if normalized_type and normalized_type in _SUBSCRIBE_ORDER_CONFIG_KEYS:
+        keys = [_SUBSCRIBE_ORDER_CONFIG_KEYS[normalized_type]]
+    else:
+        keys = ["SubscribeTvOrder", "SubscribeMovieOrder", "SubscribeMusicOrder"]
+
+    user_config = get_configured_user_configuration()
+    order_ids: list[int] = []
+    seen: set[int] = set()
+    for key in keys:
+        raw_value = await user_config.async_get(username=username, key=key)
+        if not isinstance(raw_value, list):
+            continue
+        for entry in raw_value:
+            raw_id = entry.get("id") if isinstance(entry, dict) else entry
+            if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)):
+                continue
+            try:
+                parsed_id = int(raw_id)
+            except ValueError:
+                continue
+            if parsed_id not in seen:
+                seen.add(parsed_id)
+                order_ids.append(parsed_id)
+    return order_ids
+
+
 @router.get(
     "/",
     summary="查询所有订阅",
@@ -247,15 +306,15 @@ def matches_subscribe_music_type(
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_subscribes(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
     """
-    查询所有订阅
+    保留旧列表的全量和可选分页契约，筛选与排序仅由 /page 接受。
     """
     username = None if current_user.is_superuser else current_user.name
     page, count = resolve_compatible_pagination(page, count)
@@ -263,6 +322,118 @@ async def read_subscribes(
         response.headers[COLLECTION_TOTAL_HEADER] = str(await query.count_public(username, **_owner_query(current_user)))
     subscribes = await query.list_public(username, page=page, count=count, **_owner_query(current_user))
     return await _attach_execution_status(subscribes, status_service)
+
+
+_SUBSCRIBE_BLOCK = TypeAdapter(list[_SchemaSubscribe])
+
+
+def _subscription_changes(items: list[_SchemaSubscribe], user: ApiPrincipal, previous: str) -> tuple[list[_SchemaSubscribe], list[str]]:
+    """
+    只比较本次鉴权、排序及附加执行状态后的公开结果。每块 24 条，页尾不足一块时独立比较。
+
+    :param items: 当前账号可见的分页结果
+    :param user: 已认证的请求账号
+    :param previous: 客户端按块保存的版本，初次读取为 v1
+    :return: 发生变化的整块内容和所有当前块版本
+    """
+    known = previous.split(".")[1:]
+    prefix = f"{getattr(user, 'id', None)}:{user.is_superuser}:{user.name}:".encode()
+    versions, changes = [], []
+    for index, start in enumerate(range(0, len(items), 24)):
+        block = items[start:start + 24]
+        version = hashlib.blake2b(prefix + _SUBSCRIBE_BLOCK.dump_json(block), digest_size=16).hexdigest()
+        versions.append(version)
+        if index >= len(known) or known[index] != version:
+            changes.extend(block)
+    return changes, versions
+
+
+@router.get(
+    "/page",
+    summary="分页查询订阅",
+    response_model=_SchemaSubscribePage,
+)
+async def read_subscribe_page(
+    query: SubscriptionQueryService = Depends(get_subscription_query_service),
+    status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.list")),
+    page: Annotated[int, Query(ge=1, description="从 1 开始的页码")] = 1,
+    count: Annotated[int, Query(ge=1, le=200, description="每页最多返回的订阅数")] = 24,
+    mtype: Annotated[
+        Optional[str],
+        Query(alias="type", description="可选媒体类型筛选，支持电影、电视剧、音乐"),
+    ] = None,
+    status: Annotated[
+        Optional[str],
+        Query(
+            description=(
+                "可选订阅状态筛选，支持 all、active、paused、pending、best_version、not_started、subscribing"
+            )
+        ),
+    ] = None,
+    keyword: Annotated[
+        Optional[str],
+        Query(description="可选搜索关键词，在服务端匹配订阅名称、搜索词、年份、用户名与简介"),
+    ] = None,
+    sort_by: Annotated[
+        Optional[str],
+        Query(description="可选排序字段，支持 custom、date、last_update、lack_episode、progress、name"),
+    ] = None,
+    sort_order: Annotated[
+        Optional[str],
+        Query(description="可选排序方向，支持 asc、desc"),
+    ] = None,
+    blocks: Annotated[Optional[str], Query(max_length=300, description="按 24 条分块增量刷新，v1 后跟点分隔版本")] = None,
+) -> _SchemaSubscribePage:
+    """
+    按服务端筛选、搜索与排序条件分页返回订阅列表、精确总数及各媒体类型计数。
+
+    :param blocks: 可选的分块版本，省略时沿用完整响应
+    :param query: 注入的订阅查询服务
+    :param status_service: 注入的订阅执行状态查询服务
+    :param current_user: 当前登录用户
+    :param page: 从 1 开始的页码
+    :param count: 每页最多返回的条目数，上限 200
+    :param mtype: 可选媒体类型筛选
+    :param status: 可选订阅状态筛选
+    :param keyword: 可选搜索关键词
+    :param sort_by: 可选排序字段，默认按添加时间倒序
+    :param sort_order: 可选排序方向
+    :return: 包含当前页订阅、筛选总数、翻页标记与各类型计数的分页对象
+    """
+    username = None if current_user.is_superuser else current_user.name
+    effective_sort_by = normalize_subscribe_sort_by(sort_by) or "date"
+    custom_order_ids = (
+        await _load_custom_subscribe_order_ids(current_user.name, mtype)
+        if effective_sort_by == "custom"
+        else []
+    )
+    subscribes, total, type_counts = await query.query_public_page(
+        username,
+        page=page,
+        count=count,
+        mtype=mtype,
+        status=status,
+        keyword=keyword,
+        sort_by=effective_sort_by,
+        sort_order=sort_order,
+        custom_order_ids=custom_order_ids,
+        include_type_counts=True,
+        **_owner_query(current_user),
+    )
+    items = await _attach_execution_status(subscribes, status_service)
+    versions = None
+    if blocks == "v1" or (blocks and blocks.startswith("v1.")):
+        items, versions = _subscription_changes(items, current_user, blocks)
+    return _SchemaSubscribePage(
+        block_versions=versions,
+        items=items,
+        total=total,
+        page=page,
+        count=count,
+        has_more=(page * count) < total,
+        type_counts=type_counts,
+    )
 
 
 @router.get("/calendar", summary="查询日期窗口内的订阅日历", response_model=_SchemaSubscribeCalendarPage)
@@ -273,7 +444,7 @@ async def subscribe_calendar(
     page: Annotated[int, Query(ge=1, description="从 1 开始的页码")] = 1,
     count: Annotated[int, Query(ge=1, le=200, description="每页最多返回的日历条目数")] = 50,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_permission("subscribe", "subscribe.calendar")),
 ) -> _SchemaSubscribeCalendarPage:
     """
     只返回指定播出日期内的精简日历事件，避免客户端逐订阅查询所有季集详情。
@@ -331,7 +502,7 @@ async def list_subscribes(
 async def create_subscribe(
     *,
     subscribe_in: _SchemaSubscribe,
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_subscribe_operation("subscription.add")),
 ) -> _SchemaResponse[dict[str, Any]]:
     """
     新增订阅
@@ -455,7 +626,7 @@ async def update_subscribe(
     *,
     subscribe_in: _SchemaSubscribe,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_subscribe_operation("subscription.update")),
 ) -> Any:
     """
     更新订阅信息
@@ -546,7 +717,7 @@ async def update_subscribe_status(
     subid: int,
     state: str,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.status.update")),
 ) -> Any:
     """
     更新订阅状态
@@ -576,7 +747,7 @@ async def subscribe_media_identity(
     music_type: Optional[str] = None,
     episode_group: Optional[str] = None,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.find")),
 ) -> Any:
     """
     按原生身份、共同 TMDB 身份依次查询，最后保留类型、标题和年份的提示回退。
@@ -626,7 +797,7 @@ async def delete_subscribe_by_media_identity(
     season: Optional[int] = None,
     music_type: Optional[str] = None,
     command: DeleteSubscriptionsByIdentityCommand = Depends(get_delete_subscriptions_by_identity_command),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.delete_by_media")),
 ) -> Any:
     """
     根据任意媒体数据源 ID 删除订阅。
@@ -724,7 +895,7 @@ async def subscribe_history(
     page: PositivePageParam = 1,
     count: PositiveCountParam = 30,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.history")),
 ) -> Any:
     """
     分页查询电影、电视剧或音乐订阅历史，并通过响应头写入精确总数。
@@ -762,7 +933,7 @@ async def subscribe_history(
 async def delete_subscribe_history(
     history_id: int,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.history.delete")),
 ) -> Any:
     """
     删除订阅历史
@@ -797,7 +968,7 @@ async def popular_subscribes(
     min_rating: Optional[float] = None,
     max_rating: Optional[float] = None,
     sort_type: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subscription.popular")),
 ) -> Any:
     """
     查询热门订阅，并按当前实例图片域名返回 TMDB 海报和背景图。
@@ -882,7 +1053,7 @@ async def user_subscribes(
     response: Response = None,  # type: ignore[assignment]
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
     status_service: SubscriptionExecutionStatusService = Depends(get_subscription_execution_status_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.user.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -906,7 +1077,7 @@ async def user_subscribes(
 def subscribe_files(
     subscribe_id: int,
     repository: SubscriptionQueryPort = Depends(get_sync_subscription_repository),
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_web_operation("subscription.files")),
 ) -> Any:
     """
     订阅相关文件信息
@@ -918,7 +1089,8 @@ def subscribe_files(
     )
     subscribe = repository.get(subscribe_id)
     if subscribe is not None and SubscriptionMutationService.can_access(subscribe, actor):
-        return SubscribeChain().subscribe_files_info(subscribe)
+        with media_library_scope(member=member_token(current_user)):
+            return SubscribeChain().subscribe_files_info(subscribe)
     return _SchemaSubscrbieInfo()
 
 
@@ -926,7 +1098,7 @@ def subscribe_files(
 async def subscribe_share(
     sub: _SchemaSubscribeShare,
     mutation: SubscriptionMutationService = Depends(get_subscription_mutation_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.share")),
 ) -> Any:
     """
     分享订阅
@@ -971,7 +1143,7 @@ async def subscribe_share_delete(
 @router.post("/fork", summary="复用订阅", response_model=_SchemaResponse[_SchemaIdData])
 async def subscribe_fork(
     sub: _SchemaSubscribeShare,
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.fork")),
 ) -> Any:
     """
     复用订阅
@@ -1038,7 +1210,7 @@ async def subscribe_shares(
     min_rating: Optional[float] = None,
     max_rating: Optional[float] = None,
     sort_type: Optional[str] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subscription.shares")),
 ) -> Any:
     """
     查询分享的订阅，并按当前实例图片域名返回 TMDB 海报和背景图。
@@ -1071,7 +1243,7 @@ async def subscribe_shares(
     response_model=List[_SchemaSubscribeShareStatistics],
 )
 async def subscribe_share_statistics(
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("subscription.share.statistics")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -1145,7 +1317,7 @@ async def confirm_subscription_ownership(
 async def read_subscribe(
     subscribe_id: int,
     query: SubscriptionQueryService = Depends(get_subscription_query_service),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.get")),
 ) -> Any:
     """
     根据订阅编号查询订阅信息
@@ -1164,7 +1336,7 @@ async def read_subscribe(
 async def delete_subscribe(
     subscribe_id: int,
     command: DeleteSubscribeCommand = Depends(get_delete_subscribe_command),
-    current_user: ApiPrincipal = Depends(get_current_active_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("subscription.delete")),
 ) -> Any:
     """
     删除订阅信息

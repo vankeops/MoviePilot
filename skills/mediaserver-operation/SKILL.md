@@ -1,6 +1,6 @@
 ---
 name: mediaserver-operation
-version: 4
+version: 6
 description: >-
   Use this skill when the user asks to inspect, diagnose, or directly operate a
   configured Emby, Jellyfin, Plex, ZSpace, UGREEN, TrimeMedia, or Navidrome
@@ -311,6 +311,19 @@ Emby/Jellyfin/Plex binding and never falls back to an administrator. A successfu
 unmark returns `success=true,data=false`; refresh authoritative item and parent
 counts afterward. This REST route does not add a gateway or provider action.
 
+## Web playback
+
+For local video, `stream-info` may include `completion_position_ms`. Report the
+actual position on reaching that point, keeping the playback session open for
+the credits. After the server accepts the update, refresh continue watching and
+the season and series counts for the current account.
+
+For external video, the Web player can request `stream-info` with `web_playback=1`.
+Use the optional same-origin `compatible_url` for adaptive HLS when the browser
+cannot play the original. Keep the original server, source and session for progress
+and report `play_method=Transcode`. Leave the returned URLs intact. Local libraries
+offer compatible versions according to their own conversion settings.
+
 ## Multipart REST Details
 
 Emby/Jellyfin responses from `GET /api/v1/mediaserver/detail?server=...&itemid=...`
@@ -321,3 +334,16 @@ and optional `media_source_id`; keep parts separate from alternate `media_source
 When selecting another version, fetch its details using that version's media source
 ID (its item ID), then expand its own queue. This REST capability adds no
 `mediaserver_operation` action and does not change the native `items.detail` projection.
+
+## Native local libraries
+
+For SMB libraries with on-demand conversion enabled, an original source may
+include `compatible_source_id`. Select the matching entry in `media_sources`
+for adaptive playback. Never derive a source ID from a filename or suffix.
+
+`MoviePilot Local` is the optional user-scoped library exposed through the native media REST API. It has no external provider credential or administrative provider command. Do not suggest binding a third-party account for it. For setup or access questions, refer to `docs/local-media-library.md` and check the member's folder assignment without requesting tokens or exposing private paths.
+
+
+## Native playback on TrimeMedia
+
+For a mixed library, use the returned `next_start_index` even if the filtered page has fewer cards than requested. Native clients use the manifest's complete same-origin `content_url` with the playback session intact. Only the media stream accepts an ordinary user login Bearer or a resource cookie. Do not request upstream credentials or copy authenticated URLs into diagnostics.

@@ -22,6 +22,7 @@ from app.api.endpoints.music import (
 from app.domain.context import MusicAlbumInfo, MusicArtistInfo, MusicInfo, MusicRelease
 from app.schemas.mediaserver import ExistMediaInfo
 from app.schemas.music import MusicLibraryStatusRequest, MusicRecognizeRequest
+from app.schemas.token import TokenPayload
 from app.schemas.types import MUSIC_ENTITY_ALBUM, MUSIC_ENTITY_RECORDING, MediaSource, MediaType
 
 
@@ -529,7 +530,7 @@ def test_music_library_status_marks_existing_albums():
     )
 
     with patch("app.api.endpoints.music.MediaChain", return_value=media_chain):
-        result = music_library_status(request=request, _=Mock())
+        result = music_library_status(request=request, _=TokenPayload(sub=7, username="viewer"))
 
     assert [(item.media_id, item.exists) for item in result] == [
         ("album-1", True),
@@ -562,7 +563,7 @@ def test_music_library_status_treats_release_group_without_track_count_as_existi
     )
 
     with patch("app.api.endpoints.music.MediaChain", return_value=media_chain):
-        result = music_library_status(request=request, _=Mock())
+        result = music_library_status(request=request, _=TokenPayload(sub=7, username="viewer"))
 
     assert result[0].exists is True
     call = media_chain.media_exists.call_args
@@ -643,7 +644,6 @@ async def test_disabled_music_api_rejects_requests_before_business_execution(mon
 
     app = FastAPI()
     app.include_router(endpoint.router, prefix="/music")
-    app.dependency_overrides[endpoint.verify_token] = lambda: Mock()
     chain = Mock(side_effect=AssertionError("音乐关闭时不能进入业务链"))
     monkeypatch.setattr(endpoint, "MediaChain", chain)
     monkeypatch.setattr(settings, "MUSIC_ENABLE", False)

@@ -3,6 +3,7 @@
 """
 
 import copy
+import functools
 import json
 import os
 import platform
@@ -64,6 +65,71 @@ SettingConverter = Callable[[Any, Any], Tuple[Any, bool]]
 SettingMigration = Callable[[Dict[str, Any]], Dict[str, Tuple[Any, Any]]]
 SettingValidator = Callable[[Any], Optional[str]]
 SettingSerializer = Callable[[Any], str]
+
+_BIG_MEMORY_MODE_MIN_BYTES = 4 * 1024**3
+_CGROUP_MEMORY_LIMIT_PATHS = (
+    Path("/sys/fs/cgroup/memory.max"),
+    Path("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+)
+
+
+@functools.cache
+def _cgroup_memory_limit_bytes() -> Optional[int]:
+    """
+    读取当前进程可用的 cgroup 或虚拟机物理内存上限。
+
+    Docker Desktop、Colima 等运行时可能只限制虚拟机内存，不为容器写入
+    ``memory.max``。此时回退到当前环境可见的物理内存，避免大内存配置在小型
+    虚拟机中失去保护。
+
+    :return: 内存上限，无法读取时返回 None
+    """
+    for path in _CGROUP_MEMORY_LIMIT_PATHS:
+        try:
+            raw_value = path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            continue
+        if not raw_value or raw_value == "max":
+            continue
+        try:
+            limit = int(raw_value)
+        except ValueError:
+            continue
+        if 0 < limit < 1 << 60:
+            return limit
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
+    try:
+        page_size = int(sysconf("SC_PAGE_SIZE"))
+        page_count = int(sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError, TypeError):
+        return None
+    physical_memory = page_size * page_count
+    return physical_memory if 0 < physical_memory < 1 << 60 else None
+
+
+@functools.cache
+def _allow_big_memory_mode(configured: bool) -> bool:
+    """
+    判断大内存模式是否适合当前进程的资源上限。
+
+    受限容器仍保留大内存模式配置项和业务开关，但使用标准缓存与线程池额度，
+    避免显式配置沿用到小于 4 GiB 的容器后把内存预算耗尽。
+
+    :param configured: 部署是否显式开启大内存模式
+    :return: 是否采用大内存资源配置
+    """
+    if not configured:
+        return False
+    limit = _cgroup_memory_limit_bytes()
+    if limit is not None and limit < _BIG_MEMORY_MODE_MIN_BYTES:
+        logger.warning(
+            "检测到 cgroup 内存上限为 %.2f GiB，自动使用标准内存配置以避免大内存模式耗尽容器预算",
+            limit / 1024**3,
+        )
+        return False
+    return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -260,6 +326,8 @@ class ConfigModel(BaseModel):
     HOST: str = Field(default="0.0.0.0", description='API监听地址')
     PORT: int = Field(default=3001, description='API监听端口')
     NGINX_PORT: int = Field(default=3000, description='前端监听端口')
+    MDNS_ENABLED: bool = Field(default=True, description='启用电视端局域网自动发现，重启生效')
+    MDNS_NAME: str = Field(default="MoviePilot", description='电视端局域网发现显示的实例名，重启生效')
     CONFIG_DIR: Optional[str] = Field(default=None, description='配置文件目录')
     MOVIEPILOT_SAFE_MODE: bool = Field(default=False, description='安全模式，仅保留核心 API，跳过插件、调度器、监控、命令和工作流等扩展启动项')
     BTRFS_FSID_DEDUP: bool = Field(default=False, description='是否启用 Btrfs FSID 子卷容量去重（仅 Linux amd64/arm64）')
@@ -412,11 +480,11 @@ class ConfigModel(BaseModel):
     )
     SCRAP_SEASON_IMAGE_TO_ROOT: bool = Field(
         default=True,
-        description='季图片是否同时写入剧集根目录；关闭后仅写季目录，不清理已有图片',
+        description='未单独指定保存位置的季图片是否同时写入剧集根目录，关闭后仅写季目录，不清理已有图片',
     )
     SCRAP_IMAGE_ALIAS: bool = Field(
         default=True,
-        description='是否为背景图和缩略图写入兼容别名文件；关闭后每张图片只写入来源名称',
+        description='是否为背景图和缩略图写入兼容别名文件，已指定文件名数组的类型仅写入所选名称',
     )
     SCRAP_4K_BACKGROUND: bool = Field(
         default=True,
@@ -495,6 +563,7 @@ class ConfigModel(BaseModel):
     # Fanart配置
     FANART_ENABLE: bool = Field(default=True, description='Fanart开关')
     FANART_LANG: str = Field(default="zh,en", description='Fanart语言')
+    FANART_IMAGE_DOMAIN: str = Field(default="", description='Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址')
     FANART_API_KEY: str = Field(default="d2d31f9ecabea050fc7d68aa3146015f", description='Fanart 接口访问密钥')
 
     # 云盘配置
@@ -591,7 +660,7 @@ class ConfigModel(BaseModel):
     SUBSCRIBE_STATISTIC_SHARE: bool = Field(default=True, description='订阅数据共享')
     SUBSCRIBE_SEARCH: bool = Field(default=False, description='订阅搜索开关')
     SUBSCRIBE_SEARCH_INTERVAL: int = Field(default=24, description='订阅搜索时间间隔（小时）')
-    LOCAL_EXISTS_SEARCH: bool = Field(default=True, description='检查本地媒体库是否存在资源开关')
+    LOCAL_EXISTS_SEARCH: bool = Field(default=True, description='未指定媒体服务器时按整理目录和命名模板检查文件，不影响已配置的本地媒体库查重')
 
     # 站点配置
     SITEDATA_REFRESH_INTERVAL: int = Field(default=6, description='站点数据刷新间隔（小时）')
@@ -794,7 +863,7 @@ class ConfigModel(BaseModel):
     FEISHU_ENCRYPT_KEY: Optional[str] = Field(default=None, description='飞书事件加密 Key')
 
     # 性能配置
-    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式')
+    BIG_MEMORY_MODE: bool = Field(default=False, description='大内存模式（受限容器内自动使用标准内存配置）')
     RUST_ACCEL: Annotated[bool, SettingPolicy(validate=_validate_rust_accel)] = Field(
         default=True,
         description='Rust 加速总开关，free-threaded 运行时固定启用',
@@ -897,6 +966,10 @@ class ConfigModel(BaseModel):
     SCHEDULER_JOB_TIMEOUT: int = Field(default=3600, ge=0, description='协程调度任务默认执行超时秒数，0为不限制；不强行终止同步线程')
     AI_AGENT_GLOBAL: bool = Field(default=False, description='合局AI智能体')
     AI_AGENT_HIDE_ENTRY: bool = Field(default=False, description='是否隐藏前端全局智能体入口')
+    APP_AGENT_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项',
+    )
     AI_AGENT_PET: str = Field(default="", description='默认助手形象，格式为 插件ID:形象key，留空使用内置机器人；用户个人选择优先')
     AI_AGENT_OUTPUT_LANGUAGE: str = Field(default="zh-CN", description='内置智能助手输出语言，默认使用简体中文')
     LLM_PROVIDER: str = Field(default="deepseek", description='LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）')
@@ -1470,7 +1543,7 @@ class Settings(BaseSettings, ConfigModel, LogConfigModel):
         """
         根据内存模式返回系统配置。
         """
-        if self.BIG_MEMORY_MODE:
+        if _allow_big_memory_mode(self.BIG_MEMORY_MODE):
             return SystemConfModel(
                 torrents=200,
                 refresh=100,

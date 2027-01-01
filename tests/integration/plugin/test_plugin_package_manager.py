@@ -3,7 +3,9 @@
 """
 
 import errno
+import os
 import shutil
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -273,6 +275,49 @@ async def test_file_list_download_preserves_binary_payload_in_injected_plugin_ro
     assert (plugin_root / "demoplugin" / "nested" / "file.py").read_bytes() == payload
 
 
+@pytest.mark.asyncio
+async def test_file_list_download_passes_contents_api_url(monkeypatch, tmp_path):
+    """
+    文件下载应把 Contents API 地址交给传输层作为镜像失败后的降级出口。
+    """
+    plugin_root = tmp_path / "plugins"
+    response = SimpleNamespace(status_code=200, content=b"payload", text="")
+    manager = PluginPackageManager(source=Mock(), plugin_root=plugin_root)
+    sync_request = Mock(return_value=response)
+    async_request = AsyncMock(return_value=response)
+    monkeypatch.setattr(
+        manager,
+        "_PluginPackageManager__request_with_fallback",
+        sync_request,
+    )
+    monkeypatch.setattr(
+        manager,
+        "_PluginPackageManager__async_request_with_fallback",
+        async_request,
+    )
+    api_url = (
+        "https://api.github.com/repos/owner/repo/contents/plugins.v2/demoplugin/file.py"
+        "?ref=main"
+    )
+    item = {
+        "path": "plugins.v2/demoplugin/file.py",
+        "download_url": (
+            "https://raw.githubusercontent.com/owner/repo/main/plugins.v2/demoplugin/file.py"
+        ),
+        "url": api_url,
+    }
+
+    assert manager._PluginPackageManager__download_files(
+        "DemoPlugin", [item], "owner/repo", "v2"
+    ) == (True, "")
+    assert await manager._PluginPackageManager__async_download_files(
+        "DemoPlugin", [item], "owner/repo", "v2"
+    ) == (True, "")
+
+    assert sync_request.call_args.kwargs["api_url"] == api_url
+    assert async_request.await_args.kwargs["api_url"] == api_url
+
+
 def test_checkpoint_does_not_scan_native_dependencies(monkeypatch, tmp_path):
     """
     普通插件文件快照不应枚举宿主全部原生发行包。
@@ -389,6 +434,85 @@ def test_activate_and_finalize_persistent_backup_are_retryable(monkeypatch, tmp_
     manager.finalize_persistent_backup(checkpoint)
 
     assert not checkpoint.backup_previous_dir.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅 POSIX 目录使用所有者写位")
+def test_committed_cleanup_releases_only_private_directories(monkeypatch, tmp_path):
+    """
+    只读目录可在提交后收尾，来源、当前运行树、持久备份及其他事务均不变。
+    """
+    manager = _manager(monkeypatch, tmp_path)
+    monkeypatch.setattr("app.adapters.system.plugin.package.SystemUtils.is_docker", lambda: True)
+    source = tmp_path / "source"
+    (source / "sub").mkdir(parents=True)
+    (source / "sub" / "payload").write_text("content", encoding="utf-8")
+    (source / "sub" / "payload").chmod(0o444)
+    for item in (source, source / "sub"):
+        item.chmod(0o555)
+    runtime = tmp_path / "app" / "plugins" / "demo"
+    backup = tmp_path / "config" / "plugins_backup" / "demo"
+    sibling = backup.parent / ".demo.previous-other"
+    for target in (runtime, backup, sibling):
+        shutil.copytree(source, target)
+    checkpoint = manager.checkpoint("Demo", "txn-1")
+    manager.stage_persistent_backup(checkpoint)
+    manager.activate_persistent_backup(checkpoint)
+    previous = checkpoint.backup_previous_dir
+    assert previous is not None
+    manager.finalize_persistent_backup(checkpoint)
+    # 即使测试用户是 root，也要断言快照目录的模式，不能只看删除是否成功。
+    assert not previous.exists()
+    snapshot = checkpoint.transaction_dir / "package"
+    assert stat.S_IMODE((snapshot / "sub").stat().st_mode) == 0o755
+    assert stat.S_IMODE((snapshot / "sub" / "payload").stat().st_mode) == 0o444
+    manager.commit(checkpoint)
+    manager.finalize_persistent_backup(checkpoint)
+    manager.commit(checkpoint)
+    assert not checkpoint.transaction_dir.exists()
+    for target in (source, runtime, backup, sibling):
+        assert stat.S_IMODE((target / "sub").stat().st_mode) == 0o555
+        assert (target / "sub" / "payload").read_text(encoding="utf-8") == "content"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="仅 POSIX 目录使用所有者写位")
+@pytest.mark.parametrize("unsafe", ["outside", "link", "extra", "denied", "alias", "file"])
+def test_committed_cleanup_retains_ambiguous_or_inaccessible_trees(monkeypatch, tmp_path, unsafe):
+    """
+    拒绝被替换的路径、嵌套链接和未知条目，权限错误不得吞掉。
+    """
+    manager = _manager(monkeypatch, tmp_path)
+    monkeypatch.setattr("app.adapters.system.plugin.package.SystemUtils.is_docker", lambda: True)
+    backup = tmp_path / "config" / "plugins_backup" / "demo"
+    backup.mkdir(parents=True)
+    checkpoint = manager.checkpoint("Demo", "txn-1")
+    previous = checkpoint.backup_previous_dir
+    assert previous is not None
+    previous.mkdir()
+    previous.chmod(0o555)
+    other = tmp_path / "other"
+    other.mkdir()
+    other.chmod(0o555)
+    snapshot = checkpoint.transaction_dir / "package"
+    snapshot.mkdir()
+    if unsafe == "outside":
+        checkpoint.backup_previous_dir = other
+    elif unsafe == "link":
+        (snapshot / "sub").symlink_to(other, target_is_directory=True)
+    elif unsafe == "extra":
+        (checkpoint.transaction_dir / "unexpected").touch()
+    elif unsafe == "alias":
+        backup.rmdir()
+        backup.symlink_to(previous, target_is_directory=True)
+    elif unsafe == "file":
+        snapshot.rmdir()
+        snapshot.touch()
+    else:
+        monkeypatch.setattr(os, "fchmod", Mock(side_effect=PermissionError))
+    with pytest.raises(PermissionError if unsafe == "denied" else ValueError):
+        manager.finalize_persistent_backup(checkpoint)
+    assert snapshot.exists()
+    assert stat.S_IMODE(previous.stat().st_mode) == 0o555
+    assert stat.S_IMODE(other.stat().st_mode) == 0o555
 
 
 def test_rollback_removes_staging_but_preserves_current_backup(monkeypatch, tmp_path):

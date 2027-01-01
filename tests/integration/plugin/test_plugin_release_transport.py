@@ -4,6 +4,7 @@
 
 import io
 import zipfile
+from contextlib import asynccontextmanager, contextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -78,9 +79,33 @@ async def test_release_install_uses_anonymous_mirror_then_authenticated_api(
         """
         为同步或异步适配器提供相同的离线响应序列。
         """
+        @contextmanager
+        def stream(**kwargs):
+            """
+            按块返回离线制品。
+            """
+            response = send(options, **kwargs)
+            yield SimpleNamespace(status_code=response.status_code, iter_content=lambda **_: [response.content])
+
+        @asynccontextmanager
+        async def async_stream(**kwargs):
+            """
+            模拟真实异步响应迭代接口。
+            """
+            response = send(options, **kwargs)
+
+            async def blocks(**_):
+                """
+                返回完整测试块。
+                """
+                yield response.content
+
+            yield SimpleNamespace(status_code=response.status_code, aiter_bytes=blocks)
+
         request_mock = AsyncMock if asynchronous else Mock
         return SimpleNamespace(
             get_res=request_mock(side_effect=lambda **kwargs: send(options, **kwargs)),
+            get_stream=async_stream if asynchronous else stream,
         )
 
     monkeypatch.setattr(client, "AsyncRequestUtils" if asynchronous else "RequestUtils", request_factory)
@@ -94,12 +119,12 @@ async def test_release_install_uses_anonymous_mirror_then_authenticated_api(
     assert (tmp_path / "demoplugin" / "__init__.py").read_text() == "plugin_payload = True\n"
     assert requests[0] == (
         "https://api.github.com/repos/owner/repo/releases/tags/DemoPlugin_v1.2.3",
-        {"headers": headers, "timeout": 7, **({"proxies": proxy} if use_proxy else {})},
+        {"headers": headers, "timeout": 7, "verify": True, **({"proxies": proxy} if use_proxy else {})},
     )
     assert requests[1] == (
         "https://mirror.example/https://github.com/owner/repo/releases/download/"
         "DemoPlugin_v1.2.3/demoplugin_v1.2.3.zip",
-        {"headers": {"Accept": "application/octet-stream"}, "timeout": 7},
+        {"headers": {"Accept": "application/octet-stream"}, "timeout": 7, "verify": True},
     )
     if mirror_result == "success":
         assert len(requests) == 2
@@ -109,6 +134,7 @@ async def test_release_install_uses_anonymous_mirror_then_authenticated_api(
             {
                 "headers": {**headers, "Accept": "application/octet-stream"},
                 "timeout": 7,
+                "verify": True,
                 **({"proxies": proxy} if use_proxy else {}),
             },
         )]
@@ -131,7 +157,7 @@ def test_unconfigured_mirror_preserves_authenticated_asset_api(monkeypatch, use_
     )
     assert strategies == [(
         "代理" if use_proxy else "直连", api_url,
-        {"headers": headers, "timeout": 7, **({"proxies": proxy} if use_proxy else {})},
+        {"headers": headers, "timeout": 7, "verify": True, **({"proxies": proxy} if use_proxy else {})},
     )]
 
 

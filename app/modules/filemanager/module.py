@@ -10,7 +10,7 @@ from app.adapters.system.fsproxy import fsproxy
 from app.adapters.system.host import SystemUtils
 from app.application.directory import DirectoryHelper
 from app.application.messaging.message import MessageHelper
-from app.application.storage import StorageHelper, StorageModuleCallPolicy, StorageSnapshot
+from app.application.storage import SnapshotOutput, StorageHelper, StorageModuleCallPolicy, StorageSnapshot
 from app.application.transfer.execution import TransferPlanningRejectedError, TransferStepRunner
 from app.application.transfer.storage import transfer_storage_invocation
 from app.application.transfer.workflow import TransferPlanCheckpoint, TransferPlanningInput
@@ -373,6 +373,23 @@ class FileManagerModule(_ModuleBase):
 
         return result
 
+    def list_files_strict(self, fileitem: FileItem) -> Optional[FileItemQueryResult]:
+        """
+        委托与文件整理相同的实例严格读取目录，拒绝把部分返回解释为空目录。
+
+        :param fileitem: 已确认的目录，包含云盘的目录编号和空间编号
+        :return: 当前提供方的完整目录回执，其他提供方返回 None
+        """
+        if not self._supports_storage(fileitem.storage):
+            return None
+        operator = self.__get_storage_oper(fileitem.storage)
+        if not operator or fileitem.type != "dir" or not fileitem.path:
+            raise StorageQueryError("无法确认存储目录")
+        children = operator.list_strict(fileitem)
+        if not isinstance(children, list):
+            raise StorageQueryError("未收到完整的目录清单")
+        return FileItemQueryResult(item=fileitem.model_copy(update={"children": children}))
+
     def any_files(self, fileitem: FileItem, extensions: Optional[list[str]] = None) -> Optional[bool]:
         """
         查询目录下是否存在指定扩展名的文件或任意子项。
@@ -635,6 +652,8 @@ class FileManagerModule(_ModuleBase):
         if not storage_oper:
             logger.error(f"不支持 {storage} 的快照处理")
             return None
+        if isinstance(previous_snapshot, SnapshotOutput) and type(storage_oper).snapshot is not StorageBase.snapshot:
+            previous_snapshot = previous_snapshot.previous()
         return storage_oper.snapshot(
             path,
             last_snapshot_time=last_snapshot_time,

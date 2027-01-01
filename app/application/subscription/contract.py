@@ -634,10 +634,46 @@ def subscription_added_notification_key(
     return f"{event_key}:notification"
 
 
+@dataclass(frozen=True, slots=True)
+class SubscriptionPageWindow:
+    """
+    可直接在数据库排序和分页的订阅查询条件，账号身份优先于可变用户名。
+
+    :param username: 普通用户的本地用户名，管理员查询全部时为空
+    :param owner_identity: 稳定账号标识，有值时按该标识限定可见范围
+    :param media_type: 归一化后的媒体类型，空值代表全部类型
+    :param status: 可直接按持久化字段判断的状态，空值代表不限状态
+    :param sort_by: 添加时间、最后更新或缺集数对应的排序字段
+    :param ascending: 是否按升序排列，时间相同时主键同向排序
+    :param page: 从 1 开始的页码
+    :param count: 每页最多返回的记录数
+    """
+
+    username: str | None
+    owner_identity: str | None
+    media_type: str | None
+    status: str | None
+    sort_by: str
+    ascending: bool
+    page: int
+    count: int
+
+
 class SubscriptionQueryPort(Protocol):
     """
     Chain、Workflow、Agent 和 Application 共用的订阅查询端口。
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int, dict[str | None, int]] | None:
+        """
+        在用户可见范围内对订阅排序和分页。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        ...
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
@@ -734,6 +770,16 @@ class SubscriptionQueryPort(Protocol):
         :param page: 页码，从 1 开始；可选窗口仅在 page 和 count 均提供时生效
         :param count: 每页最多返回的记录数
         :return: 属于指定用户且满足其他筛选条件的订阅快照列表
+        """
+        ...
+
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
         """
         ...
 
@@ -897,6 +943,7 @@ class SubscriptionWritePort(Protocol):
         after_commit: Optional[AfterCommitEffect] = None,
         notification: Optional[Mapping[str, JsonData]] = None,
         occurrence_id: Optional[str] = None,
+        event_mediainfo: Optional[Mapping[str, JsonData]] = None,
     ) -> tuple[int, str]:
         """
         在独立同步事务中新增订阅；occurrence_id 标识本次创建事实。
@@ -907,6 +954,7 @@ class SubscriptionWritePort(Protocol):
         :param after_commit: 新建提交后或查重命中已有订阅时执行的回调；None 表示无附加回调
         :param notification: 提交后通知使用的字段快照；None 表示不附加通知意图
         :param occurrence_id: 本次创建事实标识，参与副作用幂等键；None 时由实现生成
+        :param event_mediainfo: 供 outbox 投递 subscribe.added 事件使用的完整媒体信息快照；None 时回退订阅写入字段
         :return: 订阅主键与结果说明组成的元组；已有订阅返回原主键，未能新增时主键为 0
         """
         ...
@@ -919,6 +967,7 @@ class SubscriptionWritePort(Protocol):
         after_commit: Optional[AsyncAfterCommitEffect] = None,
         notification: Optional[Mapping[str, JsonData]] = None,
         occurrence_id: Optional[str] = None,
+        event_mediainfo: Optional[Mapping[str, JsonData]] = None,
     ) -> tuple[int, str]:
         """
         在独立异步事务中新增订阅；occurrence_id 标识本次创建事实。
@@ -929,6 +978,7 @@ class SubscriptionWritePort(Protocol):
         :param after_commit: 新建提交后或查重命中已有订阅时执行的回调；None 表示无附加回调
         :param notification: 提交后通知使用的字段快照；None 表示不附加通知意图
         :param occurrence_id: 本次创建事实标识，参与副作用幂等键；None 时由实现生成
+        :param event_mediainfo: 供 outbox 投递 subscribe.added 事件使用的完整媒体信息快照；None 时回退订阅写入字段
         :return: 订阅主键与结果说明组成的元组；已有订阅返回原主键，未能新增时主键为 0
         """
         ...

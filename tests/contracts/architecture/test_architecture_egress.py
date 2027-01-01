@@ -34,7 +34,9 @@ FROZEN_EGRESS_EDGES_BY_REASON = {
         ("app.agent.llm.helper", "langchain_aws"),
         ("app.agent.llm.helper", "langchain_deepseek"),
         ("app.agent.llm.helper", "langchain_google_genai"),
+        ("app.agent.llm.patches.google", "langchain_google_genai"),
         ("app.agent.llm.helper", "langchain_openai"),
+        ("app.agent.llm.patches.openai", "langchain_openai"),
         ("app.agent.llm.discovery", "boto3"),
         ("app.agent.llm.discovery", "botocore"),
         ("app.agent.llm.discovery", "google.genai"),
@@ -103,7 +105,8 @@ FROZEN_EGRESS_FINGERPRINT_BY_EDGE = {
     ("app.adapters.network.http", "httpx"): "c00458c868240f1adfe6278ba22bd5c4782e9bd2fcf896114c2288bf82981ee3",
     # 池构造移入同一 owner 的专用函数以支持恢复；调用种类、数量与外连边均未增加。
     ("app.adapters.network.http", "httpx2"): "cf347be42a531743cdae292eecd31f714be16ad13584a88f49a9102688262682",
-    ("app.adapters.network.http", "requests"): "c95df710a8536328f5ee005c0ce065b9528f2f4ebae1f077315102d8c0f4c01f",
+    # 同一传输层新增 Cookie 创建与响应头提取，未增加会话或外连调用。
+    ("app.adapters.network.http", "requests"): "d1617375c7b072c2ccc9270149b7b2f770e3d97f9dd4c61ee8e2a82d7dca32ef",
     ("app.adapters.network.http", "urllib3"): "66cbd8ec4e7552bd458db0baada30f1953e6d0493793822d23a2199567bca98a",
     ("app.adapters.network.ip", "socket.gethostbyname"): "a43e8969e2f26546fcf925b258728b309f1b9b966ff3c7b48a64273b8c82d048",
     ("app.adapters.network.resolver", "socket.getaddrinfo"): "1b1ce6763d730d7aa9c35d32a668560013c939467dcb3087357ffa53653ff306",
@@ -113,8 +116,10 @@ FROZEN_EGRESS_FINGERPRINT_BY_EDGE = {
     ("app.agent.llm.helper", "langchain_anthropic"): "c8d2c3166c4d42d61e7ef38a25080cac0f93422f47393df6dc19b329a7f72265",
     ("app.agent.llm.helper", "langchain_aws"): "51dd02f5e2305cce4e1f6f29b4ed47edf54dde9f6557781178a6edf96bfeeb6b",
     ("app.agent.llm.helper", "langchain_deepseek"): "bcf8b1ffae0995cfc33cfe26609cef8014cd2ce036b845c2a88c0cd878b1ebc4",
-    ("app.agent.llm.helper", "langchain_google_genai"): "79ae88c63908da9ea36dcfc23c4ad5345bc5d1977b80cc2e0b89292d063ed8ee",
-    ("app.agent.llm.helper", "langchain_openai"): "15775bf1694780d5cf516e6cc3d3b5174ebb25e3038433132d3071e6abceba52",
+    ("app.agent.llm.helper", "langchain_google_genai"): "b8b1f4209d5382acb7fe964acbc201d46fc11eec1d5c2c9f35bca6d168a37036",
+    ("app.agent.llm.patches.google", "langchain_google_genai"): "c0dddaad85d1292e3a0ba6d3310406e3709e5ffb9c1cbdede00e19cee625ddfc",
+    ("app.agent.llm.helper", "langchain_openai"): "b6b186904369910ddddcfcd86a9c53943de2d2b53afe8eed26cde6404bbf11ba",
+    ("app.agent.llm.patches.openai", "langchain_openai"): "4c0f444777a0c49919e7f9fde8aef29499f48ca982029fda05f90aab787faf2c",
     ("app.agent.llm.discovery", "boto3"): "9b49a7988025e00f5758115804281695d11e5327b8cd49f662ec579d29419f11",
     ("app.agent.llm.discovery", "botocore"): "74285ca518bd6e863adc78e84a387abd84c4f8fd22872e447a9c4acf64386b66",
     ("app.agent.llm.discovery", "google.genai"): "5b87a7bb210b521bd21971fb6e3d19ca450658548670106e3c756c0ce3a83cad",
@@ -130,8 +135,8 @@ FROZEN_EGRESS_FINGERPRINT_BY_EDGE = {
     # SMB 原有读写经同一 owner 的故障包装器调用；新增 delete_session 仅移除失效主机缓存。
     # smbprotocol 新绑定只识别断线异常和状态码，没有新增外连调用方或传输库。
     # 删除两处进程全局 reset_connection_cache；关闭只收敛实例私有连接，没有新增 SDK 出口。
-    ("app.modules.filemanager.storages.smb", "smbclient"): "f23c19df77c5107e5cff06837e7fb0f5995eb6d6f80ceb6fd37f64b18efbbf53",
-    ("app.modules.filemanager.storages.smb", "smbprotocol"): "f1c9ba18714734a3287d273ecacc9777fdd1d8f5918e95b5003e3a84a518ed6f",
+    ("app.modules.filemanager.storages.smb", "smbclient"): "976f87c9569bfdbecaebdf74ae01962a7c508d9ba5d81f50cbd487823f48bcb0",
+    ("app.modules.filemanager.storages.smb", "smbprotocol"): "12988b2da49b26468a36a0ec86a28483f50821c09df2ff0125087f94b10bf219",
     ("app.modules.filemanager.storages.u115", "oss2"): "f70c70316df58bcd964e38eceea308a3274077f2de809f9b9ebf1e252bb11a73",
     ("app.modules.jellyfin.jellyfin", "requests"): "5c46d09ca9a4bcc0bae21ca5d554ef09baa3f901c562b27c5f5ee1439c7746b5",
     # 补充现有 SDK 返回类型导入；未增加客户端或请求路径。

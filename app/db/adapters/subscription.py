@@ -25,6 +25,7 @@ from app.application.outbox import (
     OutboxLeaseLostError,
 )
 from app.application.subscription.activity import lifecycle_activity
+from app.application.subscription.cards import SubscriptionCandidate
 from app.application.subscription.contract import (
     AfterCommitEffect as TypedAfterCommitEffect,
 )
@@ -37,6 +38,7 @@ from app.application.subscription.contract import (
     SubscriptionHistoryPatch,
     SubscriptionHistorySnapshot,
     SubscriptionIdentity,
+    SubscriptionPageWindow,
     SubscriptionPatch,
     SubscriptionSnapshot,
     SubscriptionStagingPort,
@@ -236,6 +238,7 @@ class _TransactionalSubscriptionWriter:
         after_commit: TypedAfterCommitEffect | None = None,
         notification: Mapping[str, JsonData] | None = None,
         occurrence_id: str | None = None,
+        event_mediainfo: Mapping[str, JsonData] | None = None,
     ) -> tuple[int, str]:
         """
         在独占同步会话内执行一次完整订阅新增事务。
@@ -274,6 +277,7 @@ class _TransactionalSubscriptionWriter:
                 delivered,
                 notification_payload,
                 occurrence_id=resolved_occurrence_id,
+                event_mediainfo=event_mediainfo,
             )
         finally:
             session.close()
@@ -286,6 +290,7 @@ class _TransactionalSubscriptionWriter:
         after_commit: TypedAsyncAfterCommitEffect | None = None,
         notification: Mapping[str, JsonData] | None = None,
         occurrence_id: str | None = None,
+        event_mediainfo: Mapping[str, JsonData] | None = None,
     ) -> tuple[int, str]:
         """
         在独占异步会话作用域内执行一次完整订阅新增事务。
@@ -323,6 +328,7 @@ class _TransactionalSubscriptionWriter:
                 delivered,
                 notification_payload,
                 occurrence_id=resolved_occurrence_id,
+                event_mediainfo=event_mediainfo,
             )
 
 
@@ -330,6 +336,18 @@ class TransactionalSubscriptionRepository(_TransactionalSubscriptionWriter):
     """
     以独立短 Session 实现订阅查询、新增和历史查询端口。
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int, dict[str | None, int]] | None:
+        """
+        在会话内仅投影当前订阅页。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        async with self._async_session() as session:
+            return await SessionSubscriptionRepository(session).async_sorted_page(window)
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
@@ -562,6 +580,18 @@ class TransactionalSubscriptionRepository(_TransactionalSubscriptionWriter):
 
         return await self._async_read(operation)
 
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        return await self._async_read(
+            lambda repository: repository.async_owned_ids(username, owner_identity=owner_identity)
+        )
+
     async def async_count(
         self,
         state: Optional[str] = None,
@@ -731,6 +761,21 @@ class SessionSubscriptionRepository:
     """
     复用调用方 Session，负责订阅查询投影和暂存且不提交。
     """
+
+    async def async_sorted_page(
+        self, window: SubscriptionPageWindow,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int, dict[str | None, int]] | None:
+        """
+        在会话内仅投影当前订阅页。
+
+        :param window: 已归一化的账号范围、筛选条件、排序和分页参数
+        :return: 当前页、匹配总数和筛选前的各类型计数，时间格式需要兼容解析时返回 None
+        """
+        result = await self._async_repository().async_sorted_page(window)
+        if result is None:
+            return None
+        rows, total, counts = result
+        return [_project_subscription(row) for row in rows], total, counts
 
     async def async_template_page(
         self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
@@ -945,6 +990,16 @@ class SessionSubscriptionRepository:
         )
         return [_project_subscription(record) for record in records]
 
+    async def async_owned_ids(self, username: str, *, owner_identity: str | None = None) -> set[int]:
+        """
+        仅查询当前成员可见的订阅主键，稳定账号标识优先于用户名。
+
+        :param username: 本地用户名
+        :param owner_identity: 已认证的稳定账号标识
+        :return: 授权范围内的活动订阅编号集合
+        """
+        return await self._async_repository().async_owned_ids(username, owner_identity=owner_identity)
+
     async def async_count(
         self,
         state: Optional[str] = None,
@@ -959,6 +1014,22 @@ class SessionSubscriptionRepository:
             state=state,
             username=username,
             mtype=mtype, owner_identity=owner_identity,
+        )
+
+    async def async_card_subscriptions(
+        self, media_ids: set[str], titles: set[str], *, username: Optional[str], owner_identity: Optional[str],
+    ) -> builtins.list[SubscriptionCandidate]:
+        """
+        复用请求会话一次读取当前用户可见的卡片候选，不投影完整订阅快照。
+
+        :param media_ids: 批内媒体和已知别名标识
+        :param titles: 影视提示回退标题
+        :param username: 旧主体的用户名，管理员传 None
+        :param owner_identity: 已认证主体的稳定身份
+        :return: 已过滤归属的轻量候选
+        """
+        return await self._async_repository().async_card_subscriptions(
+            media_ids, titles, username=username, owner_identity=owner_identity,
         )
 
     async def async_list_by_media_identity(

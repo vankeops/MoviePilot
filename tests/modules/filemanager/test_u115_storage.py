@@ -999,8 +999,9 @@ def test_snapshot_keeps_u115_directory_pagination(snapshot_storage: SimpleNamesp
     assert [(page["offset"], page["limit"]) for page in pages] == [(0, 1000), (1000, 1000)]
 
 
+@pytest.mark.parametrize("disk", [False, True])
 def test_poll_dispatches_old_mtime_file_from_empty_baseline_once(
-    snapshot_storage: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    snapshot_storage: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, disk: bool,
 ) -> None:
     """
     空基线下发现保留旧时间的深层移入文件，并且后续轮询不重复派发整理。
@@ -1011,7 +1012,12 @@ def test_poll_dispatches_old_mtime_file_from_empty_baseline_once(
     cache = Mock()
     cache.get.side_effect = lambda key, **_kwargs: records.get(key)
     cache.set.side_effect = lambda key, value, **_kwargs: records.__setitem__(key, value)
-    store = SnapshotStore(cache=cache)
+    from app.adapters.system.workers import runner
+    from app.runtime.workers.manager import WorkerManager
+
+    monkeypatch.setattr(runner, "manager", WorkerManager())
+    monkeypatch.setattr("app.monitor.snapshot.get_runtime_setting", lambda _: tmp_path)
+    store = SnapshotStore(cache=None if disk else cache)
     assert store.save("u115", {}, file_count=0, last_snapshot_time=100)
     dispatcher = Mock()
     dispatcher.is_transfer_candidate_path.return_value = True
@@ -1129,3 +1135,23 @@ def test_upload_drops_page_cache_of_each_completed_part(tmp_path, monkeypatch):
     assert dropped_after_parts[0][0] == 0
     for previous, current in zip(dropped_after_parts, dropped_after_parts[1:]):
         assert previous[1] == current[0]
+
+
+def test_get_stream_url_returns_session_user_agent() -> None:
+    """
+    115 直链取流只携带签链使用的客户端标识，不转发开放接口的授权头。
+    """
+    storage = _build_storage()
+    storage._request_utils = u115_module.RequestUtils()
+    storage._init_session()
+    storage._request_utils.update_headers({"Authorization": "Bearer fixture"})
+    url = "https://cdn.example/movie.nfo"
+    storage._request_api = Mock(return_value={"1": {"url": {"url": url}}})
+    fileitem = FileItem(storage="u115", path="/movie.nfo", type="file", name="movie.nfo", pickcode="abc123")
+
+    result = storage.get_stream_url(fileitem)
+
+    storage._request_api.assert_called_once_with("POST", "/open/ufile/downurl", "data", data={"pick_code": "abc123"})
+    agent = storage._request_utils._headers["User-Agent"]
+    assert agent == "W115Storage/2.0"
+    assert result == (url, {"User-Agent": agent})

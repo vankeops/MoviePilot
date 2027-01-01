@@ -2,6 +2,7 @@
 影视和音乐元数据、图片与歌词的刮削编排。
 """
 
+import asyncio
 import os
 import re
 import shutil
@@ -16,7 +17,7 @@ from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
-from typing import Any, Iterable, List, Optional, Protocol, Self, Tuple, Union, cast
+from typing import Any, BinaryIO, Iterable, List, Optional, Protocol, Self, Tuple, Union, cast
 from urllib.parse import urlsplit
 
 from app.application.audio import AudioMetadataHelper, music_cue_enabled
@@ -29,7 +30,13 @@ from app.chain.base import ChainBase
 from app.chain.lyrics import LyricsChain
 from app.chain.media import MediaChain
 from app.chain.storage import StorageChain
-from app.domain.artwork import normalize_artwork
+from app.domain.artwork import (
+    artwork_paths,
+    normalize_artwork_stream,
+    season_artwork_prefix,
+    select_artwork,
+    split_season_artwork,
+)
 from app.domain.context import (
     MediaInfo,
     MusicAlbumInfo,
@@ -58,6 +65,7 @@ from app.runtime.tasks import get_task_registry
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.media import resolve_media_identity
 from app.schemas.mediaserver import RefreshMediaItem
+from app.schemas.system import ScrapingArtwork
 from app.schemas.types import (
     MUSIC_ENTITY_ALBUM,
     MUSIC_ENTITY_RECORDING,
@@ -206,6 +214,7 @@ def _scraping_http_snapshot() -> ScrapingHttpPort:
 
 
 scraping_lock = Lock()
+_artwork_lock = Lock()
 
 current_umask = os.umask(0)
 os.umask(current_umask)
@@ -237,12 +246,18 @@ class _NfoRefreshBatch:
     """
 
     items: list[RefreshMediaItem] = field(default_factory=list)
-    keys: set[tuple[str, str, str, str]] = field(default_factory=set)
+    keys: set[tuple[str, str, str, str, str]] = field(default_factory=set)
 
 
 _NFO_REFRESH_BATCH: ContextVar[Optional[_NfoRefreshBatch]] = ContextVar(
     "scraping_nfo_refresh_batch", default=None
 )
+
+# 同一批整理会逐文件提交条目刷新，短窗口内合并后再通知媒体服务器。
+MEDIASERVER_REFRESH_COALESCE_SECONDS = 5.0
+# 合并提交失败或被取消时回填请求并退避重试，超过次数后丢弃。
+MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS = 30.0
+MEDIASERVER_REFRESH_MAX_RETRIES = 2
 
 
 def _with_nfo_refresh_batch(func: Callable[..., None]) -> Callable[..., None]:
@@ -413,7 +428,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
     统一处理影视和音乐元数据刮削，不承担媒体识别职责。
     """
 
-    CONFIG_WATCH = {SystemConfigKey.ScrapingSwitchs.value}
+    CONFIG_WATCH = {SystemConfigKey.ScrapingSwitchs.value, SystemConfigKey.ScrapingArtwork.value}
 
     IMAGE_METADATA_MAP = {
         "poster": ScrapingMetadata.POSTER,
@@ -431,6 +446,14 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         "episode-thumb": ScrapingMetadata.THUMB,
         "landscape": ScrapingMetadata.LANDSCAPE,
         "clearart": ScrapingMetadata.CLEARART,
+    }
+
+    SEASON_IMAGE_TYPES = {
+        ScrapingMetadata.POSTER,
+        ScrapingMetadata.BANNER,
+        ScrapingMetadata.THUMB,
+        ScrapingMetadata.LANDSCAPE,
+        ScrapingMetadata.BACKDROP,
     }
 
     IMAGE_ALIASES = {
@@ -456,13 +479,22 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         """
         super().__init__()
         self.storagechain = StorageChain()
-        self.scraping_policies = ScrapingConfig.from_system_config()
+        self.on_config_changed()
+        self._mediaserver_refresh_pending: list[RefreshMediaItem] = []
+        self._mediaserver_refresh_pending_keys: set[
+            tuple[str, str, str, str, str, Optional[int], Optional[int]]
+        ] = set()
+        self._mediaserver_refresh_lock = Lock()
+        self._mediaserver_refresh_flush_scheduled = False
+        self._mediaserver_refresh_retry_count = 0
 
     def on_config_changed(self) -> None:
         """
-        重新读取刮削策略，供后续任务采用最新配置。
+        重新读取刮削策略和图片偏好，供后续任务采用最新配置。
         """
         self.scraping_policies = ScrapingConfig.from_system_config()
+        artwork = get_configured_system_config().get(SystemConfigKey.ScrapingArtwork)
+        self.artwork = ScrapingArtwork.model_validate(artwork or {})
 
     def _music_lyrics_extensions(self) -> tuple[str, ...]:
         """
@@ -573,7 +605,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         ):
             return
         media_type = MediaType.MOVIE if item_type == ScrapingTarget.MOVIE else MediaType.TV
-        key = (media_type.value, mediainfo.title, str(mediainfo.year), current_fileitem.path)
+        storage = current_fileitem.storage or "local"
+        key = (media_type.value, mediainfo.title, str(mediainfo.year), storage, current_fileitem.path)
         if key in batch.keys:
             return
         batch.keys.add(key)
@@ -584,24 +617,50 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             season=season,
             episode=episode,
             target_path=Path(current_fileitem.path),
+            # 省略存储即本机，保留原有刷新事件载荷。仅远端需要额外携带具体实例。
+            target_storage=None if storage == "local" else storage,
         ))
 
-    def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
+    @staticmethod
+    def _mediaserver_refresh_item_key(
+            item: RefreshMediaItem,
+    ) -> tuple[str, str, str, str, str, Optional[int], Optional[int]]:
         """
-        异步提交条目级媒体服务器刷新，避免阻塞刮削流程。
+        生成跨批次合并刷新请求的去重键。
+
+        :param item: 媒体服务器条目刷新请求
+        :return: 包含媒体类型、标题、年份、存储实例、目标路径与季集号的去重键
+        """
+        return (
+            item.type.value if item.type else "",
+            item.title or "",
+            str(item.year or ""),
+            item.target_storage or "local",
+            str(item.target_path or ""),
+            item.season,
+            item.episode,
+        )
+
+    def _enqueue_mediaserver_refresh_locked(self, items: list[RefreshMediaItem]) -> None:
+        """
+        在已持有刷新队列锁的前提下追加去重后的待提交请求。
 
         :param items: 本批次成功写入 NFO 的媒体刷新请求列表
         """
-        if not items:
-            return
+        for item in items:
+            key = self._mediaserver_refresh_item_key(item)
+            if key in self._mediaserver_refresh_pending_keys:
+                continue
+            self._mediaserver_refresh_pending_keys.add(key)
+            self._mediaserver_refresh_pending.append(item)
 
-        async def refresh() -> None:
-            """
-            通过模块调度向所有媒体服务器提交条目刷新。
-            """
-            await self.async_run_module("mediaserver_refresh_items", items=items)
+    def _start_mediaserver_refresh_flush(self, delay: float) -> None:
+        """
+        提交刷新任务；任务登记器不可用时保留请求，由下一次提交重新调度。
 
-        coroutine = refresh()
+        :param delay: 提交前等待的秒数
+        """
+        coroutine = self._flush_mediaserver_refresh(delay)
         try:
             get_task_registry().submit_threadsafe(
                 coroutine,
@@ -610,7 +669,102 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             )
         except RuntimeError as err:
             coroutine.close()
-            logger.warning(f"提交媒体服务器条目刷新任务失败：{err}")
+            with self._mediaserver_refresh_lock:
+                self._mediaserver_refresh_flush_scheduled = False
+            logger.warning(f"媒体服务器条目刷新提交失败：{err}")
+
+    def _submit_mediaserver_refresh(self, items: list[RefreshMediaItem]) -> None:
+        """
+        将条目级媒体服务器刷新请求并入短窗口合并队列。
+
+        同一批整理会逐文件提交刷新请求，合并后再通知媒体服务器，避免连续触发整库扫描。
+
+        :param items: 本批次成功写入 NFO 的媒体刷新请求列表
+        """
+        if not items:
+            return
+        with self._mediaserver_refresh_lock:
+            self._enqueue_mediaserver_refresh_locked(items)
+            if self._mediaserver_refresh_flush_scheduled:
+                return
+            self._mediaserver_refresh_flush_scheduled = True
+        self._start_mediaserver_refresh_flush(MEDIASERVER_REFRESH_COALESCE_SECONDS)
+
+    def _discard_mediaserver_refresh_items_locked(self, items: list[RefreshMediaItem]) -> int:
+        """
+        在已持有刷新队列锁的前提下丢弃指定请求，保留其余待提交项。
+
+        :param items: 需要丢弃的媒体刷新请求列表
+        :return: 实际丢弃的请求数量
+        """
+        keys = {self._mediaserver_refresh_item_key(item) for item in items}
+        if not keys:
+            return 0
+        before = len(self._mediaserver_refresh_pending)
+        self._mediaserver_refresh_pending = [
+            item for item in self._mediaserver_refresh_pending
+            if self._mediaserver_refresh_item_key(item) not in keys
+        ]
+        self._mediaserver_refresh_pending_keys.difference_update(keys)
+        return before - len(self._mediaserver_refresh_pending)
+
+    def _retry_mediaserver_refresh(self, items: list[RefreshMediaItem], reason: str) -> None:
+        """
+        回填未成功提交的刷新请求并重试；达到重试上限后只丢弃已尝试的请求。
+
+        :param items: 已从待提交队列取走但未成功提交的媒体刷新请求列表
+        :param reason: 本次失败原因，用于日志
+        """
+        next_delay: Optional[float] = None
+        with self._mediaserver_refresh_lock:
+            self._mediaserver_refresh_flush_scheduled = False
+            self._enqueue_mediaserver_refresh_locked(items)
+            if self._mediaserver_refresh_pending:
+                if self._mediaserver_refresh_retry_count >= MEDIASERVER_REFRESH_MAX_RETRIES:
+                    dropped = self._discard_mediaserver_refresh_items_locked(items)
+                    self._mediaserver_refresh_retry_count = 0
+                    if dropped:
+                        logger.error(
+                            f"媒体服务器条目刷新失败（{reason}），已达重试上限，丢弃 {dropped} 个请求"
+                        )
+                    if self._mediaserver_refresh_pending:
+                        self._mediaserver_refresh_flush_scheduled = True
+                        next_delay = MEDIASERVER_REFRESH_COALESCE_SECONDS
+                else:
+                    self._mediaserver_refresh_retry_count += 1
+                    self._mediaserver_refresh_flush_scheduled = True
+                    next_delay = MEDIASERVER_REFRESH_RETRY_DELAY_SECONDS
+        if next_delay is not None:
+            self._start_mediaserver_refresh_flush(next_delay)
+
+    async def _flush_mediaserver_refresh(
+            self,
+            delay: float = MEDIASERVER_REFRESH_COALESCE_SECONDS,
+    ) -> None:
+        """
+        合并窗口结束后，一次提交窗口内累计的媒体服务器条目刷新请求。
+
+        :param delay: 等待秒数，重试时使用退避间隔
+        """
+        items: Optional[list[RefreshMediaItem]] = None
+        try:
+            await asyncio.sleep(delay)
+            with self._mediaserver_refresh_lock:
+                items = self._mediaserver_refresh_pending
+                self._mediaserver_refresh_pending = []
+                self._mediaserver_refresh_pending_keys.clear()
+                self._mediaserver_refresh_flush_scheduled = False
+            if not items:
+                return
+            await self.async_run_module("mediaserver_refresh_items", items=items)
+            with self._mediaserver_refresh_lock:
+                self._mediaserver_refresh_retry_count = 0
+        except asyncio.CancelledError:
+            self._retry_mediaserver_refresh(items or [], "任务已取消")
+            raise
+        except Exception as err:
+            logger.error(f"媒体服务器条目刷新失败：{err}")
+            self._retry_mediaserver_refresh(items or [], str(err))
 
     def _save_file(
             self, fileitem: _SchemaFileItem, path: Path, content: Union[bytes, str]
@@ -767,16 +921,31 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                             tmp_file.write(chunk)
                     tmp_file.flush()
 
-                original_content = tmp_file_path.read_bytes()
-                image_content, image_suffix = normalize_artwork(original_content)
-                if image_content != original_content:
-                    tmp_file_path.write_bytes(image_content)
+                image_suffix = self._normalize_artwork_file(tmp_file_path, getattr(type(http), "convert_webp", None))
                 # 刮削的图片只需要读写权限
                 tmp_file_path.chmod(0o666 & ~current_umask)
                 return tmp_file_path, image_suffix
             except Exception:
                 self._cleanup_temp_file(tmp_file_path)
                 raise
+
+    @staticmethod
+    def _normalize_artwork_file(path: Path, webp: Callable[[BinaryIO, BinaryIO], bool] | None) -> str:
+        """
+        串行转换大图，避免下载线程同时解码。候选完全写出且关闭后才替换原文件。
+        """
+        with _artwork_lock:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as output:
+                candidate = Path(output.name)
+            try:
+                with path.open("rb") as source, candidate.open("wb") as target:
+                    suffix = normalize_artwork_stream(source, target, webp)
+                    changed = target.tell() > 0
+                if changed:
+                    candidate.replace(path)
+                return suffix
+            finally:
+                candidate.unlink(missing_ok=True)
 
     def _upload_downloaded_image(
             self,
@@ -865,13 +1034,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         :return: 元数据类型与是否为 4K 背景的标记
         """
         stem = Path(image_name).stem.lower()
-        lookup_stem = stem
-
-        season_match = re.match(r"^season(?:\d+|-specials)-(.+)$", stem)
-        if season_match:
-            lookup_stem = season_match.group(1)
-
-        is_4k_background = lookup_stem in {"show4kbackground", "movie4kbackground"}
+        _, lookup_stem = split_season_artwork(stem)
+        is_4k_background = lookup_stem in {"background", "show4kbackground", "movie4kbackground"}
 
         if lookup_stem == "episode-thumb" and item_type != ScrapingTarget.EPISODE:
             return None, is_4k_background
@@ -900,16 +1064,14 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         :param season_number: 当前季号；None 表示不按季号过滤
         :return: 图片符合当前刮削上下文时返回 True
         """
-        stem = Path(image_name).stem.lower()
-        match = re.match(r"^season(\d+|-specials)-", stem)
-        if not match:
+        image_season, _ = split_season_artwork(Path(image_name).stem.lower())
+        if image_season is None:
             return True
         if item_type == ScrapingTarget.TV:
             logger.info(f"当前为电视剧根目录刮削，跳过季图片：{image_name}")
             return False
         if item_type != ScrapingTarget.SEASON or season_number is None:
             return True
-        image_season = 0 if match.group(1) == "-specials" else int(match.group(1))
         if image_season != season_number:
             logger.info(f"当前刮削季为：{season_number}，跳过非本季图片：{image_name}")
             return False
@@ -946,6 +1108,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             image_path: Path,
             metadata_type: ScrapingMetadata,
             directory_cache: dict[tuple[str, str], set[str]],
+            *,
+            exact_stem: bool = False,
     ) -> bool:
         """
         按图片类型和受支持扩展名判断目标目录是否已有图片。
@@ -956,6 +1120,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         :param image_path: 期望图片路径
         :param metadata_type: 当前图片元数据类型
         :param directory_cache: 本次刮削的目录文件名缓存
+        :param exact_stem: 显式选择的名称分别补缺，仅忽略扩展名和大小写
         :return: 已存在同类型图片时返回 True
         """
         if not fileitem.storage or not fileitem.path:
@@ -977,7 +1142,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 }
             directory_cache[cache_key] = names
 
-        stems = self._image_type_stems(image_path=image_path, metadata_type=metadata_type)
+        stems = {image_path.stem.lower()} if exact_stem else self._image_type_stems(image_path, metadata_type)
         return any(
             Path(name).stem in stems
             and (
@@ -1046,16 +1211,8 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         # 图片通常是放在当前目录 (current_fileitem) 下
         # Jellyfin/Kodi 等在季目录内使用通用图片名，而不是 season01-poster.jpg
         elif item_type == ScrapingTarget.SEASON:
-            season_image_name_map = {
-                ScrapingMetadata.POSTER: "poster",
-                ScrapingMetadata.BANNER: "banner",
-                ScrapingMetadata.THUMB: "thumb",
-                ScrapingMetadata.BACKDROP: "backdrop",
-                ScrapingMetadata.LANDSCAPE: "landscape",
-            }
-            if season_image_name := season_image_name_map.get(metadata_type):
-                hint_ext = self._normalize_image_suffix(filename_hint)
-                final_filename = f"{season_image_name}{hint_ext}"
+            if metadata_type in self.SEASON_IMAGE_TYPES:
+                final_filename = f"{metadata_type.name.lower()}{self._normalize_image_suffix(filename_hint)}"
         elif item_type == ScrapingTarget.MOVIE and current_fileitem.type == "file":
             # 电影文件的图片应与视频文件同级保存，避免把图片路径拼到文件名下面。
             parent_item = parent_fileitem or self.storagechain.get_parent_item(
@@ -1092,6 +1249,18 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         target_full_path = target_dir_path / final_filename
         return target_dir_item, target_full_path
 
+    @staticmethod
+    def _artwork_key(item_type: ScrapingTarget, metadata_type: ScrapingMetadata) -> str:
+        """
+        缩略图与横版缩略图共用命名和位置设置，写入策略仍按原始图片类型判断。
+
+        :param item_type: 媒体层级
+        :param metadata_type: 来源图片类型
+        :return: 图片偏好中的配置键
+        """
+        kind = "thumb" if metadata_type == ScrapingMetadata.LANDSCAPE else metadata_type.name.lower()
+        return f"{item_type.name.lower()}_{kind}"
+
     def _get_target_fileitems_and_paths(
             self,
             current_fileitem: _SchemaFileItem,
@@ -1099,11 +1268,15 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             metadata_type: ScrapingMetadata,
             filename_hint: Optional[str] = None,
             parent_fileitem: Optional[_SchemaFileItem] = None,
+            *,
+            names: Optional[list[str]] = None,
+            season_number: Optional[int] = None,
+            video_stems: tuple[str, ...] = (),
     ) -> List[Tuple[_SchemaFileItem, Path]]:
         """
         根据刮削上下文生成一个或多个保存目标。
 
-        季目录始终使用通用图片名；开启根目录写入时额外保存 season 前缀图片。
+        季图片按类型选择保存位置，剧集根目录使用季前缀，海报固定为 poster。
         是否补缺或覆盖仍由调用方对每个目标独立判断。
 
         :param current_fileitem: 当前刮削的目录或文件
@@ -1111,6 +1284,9 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         :param metadata_type: 元数据类型
         :param filename_hint: 刮削源返回的文件名，季图片可带 season 前缀
         :param parent_fileitem: 已知父目录，未提供时按需查询存储
+        :param names: 当前类型的命名偏好，独立的 4K 背景使用默认名称
+        :param season_number: 当前季号，来源未提供季前缀时用于生成根目录文件名
+        :param video_stems: 已列举的同级视频名，单文件或原盘时从当前项推导
         :return: 按保存顺序排列的目录项和目标路径
         """
         target_item, target_path = self._get_target_fileitem_and_path(
@@ -1120,38 +1296,42 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             filename_hint=filename_hint,
             parent_fileitem=parent_fileitem,
         )
-        targets = [(target_item, target_path)] if target_path else []
-
-        if (
-                not self.runtime_config.scrap_season_image_to_root
-                or item_type != ScrapingTarget.SEASON
-                or not current_fileitem.path
-                or not filename_hint
-                or not filename_hint.lower().startswith("season")
-                or metadata_type not in {
-                    ScrapingMetadata.POSTER,
-                    ScrapingMetadata.BANNER,
-                    ScrapingMetadata.THUMB,
-                    ScrapingMetadata.BACKDROP,
-                    ScrapingMetadata.LANDSCAPE,
-                }
-        ):
+        if not target_path:
+            return []
+        if not video_stems and current_fileitem.path:
+            current = Path(current_fileitem.path)
+            video_stems = (current.stem if current_fileitem.type == "file" else current.name,)
+        paths = artwork_paths(target_path, names, video_stems)
+        targets = [(target_item, path) for path in paths]
+        if item_type != ScrapingTarget.SEASON or metadata_type not in self.SEASON_IMAGE_TYPES:
             return targets
 
-        season_parent_item = parent_fileitem or self.storagechain.get_parent_item(
-            current_fileitem
-        )
-        if not season_parent_item:
+        key = self._artwork_key(item_type, metadata_type)
+        locations = cast(Optional[list[str]], self.artwork.season_locations.get(key))
+        source_season, source_name = split_season_artwork(Path(filename_hint or "").stem.lower())
+        if locations is None:
+            # 沿用全局开关时，只有带季前缀的来源图才在根目录写入副本。
+            if not self.runtime_config.scrap_season_image_to_root or source_season is None:
+                return targets
+        else:
+            if "season" not in locations:
+                targets = []
+            if "root" not in locations:
+                return targets
+
+        number = source_season if source_season is not None else season_number
+        if number is None:
+            return targets
+        root = parent_fileitem or self.storagechain.get_parent_item(current_fileitem)
+        if not root:
             logger.warn(f"无法获取季目录 {current_fileitem.path} 的父目录项，跳过根目录季图片")
             return targets
 
-        season_root_path = Path(current_fileitem.path).with_name(
-            self._normalize_image_filename(filename_hint) or filename_hint
-        )
-        root_target = (season_parent_item, season_root_path)
-        if root_target not in targets:
-            targets.insert(0, root_target)
-        return targets
+        prefix = season_artwork_prefix(number)
+        stems = [path.stem for path in paths] if names else [source_name or target_path.stem]
+        if metadata_type == ScrapingMetadata.POSTER:
+            stems = ["poster"]
+        return [(root, target_path.parent.parent / f"{prefix}{stem}{target_path.suffix}") for stem in stems] + targets
 
     def _expand_with_aliases(
             self,
@@ -1218,12 +1398,16 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             episode: Optional[int] = None,
     ) -> Optional[dict[str, str]]:
         """
-        获取图片名称和url，合并所有模块的结果。
-        优先使用高优先级模块的图片，低优先级模块补充缺失的图片类型。
+        按图片类型合并宿主模块清单，保留扩展媒体来源的插件优先约定。
+
+        :param mediainfo: 已识别媒体，包含当前刮削来源
+        :param season: 季号，0 表示特别篇，None 表示主媒体
+        :param episode: 单集编号，None 表示主媒体或季
+        :return: 图片文件名到地址的映射，所有来源均缺图时返回 None
         """
         # 插件扩展来源没有宿主内置刮削器，优先让插件按自身来源返回图片地址；
         # 内置来源仍保留原有多模块合并逻辑，避免改变既有图片补全顺序。
-        if mediainfo and mediainfo.media_source not in tuple(MediaSource):
+        if mediainfo.media_source and mediainfo.media_source not in tuple(MediaSource):
             plugin_images = self.run_module(
                 "metadata_img",
                 mediainfo=mediainfo,
@@ -1232,21 +1416,33 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             )
             if isinstance(plugin_images, dict):
                 return plugin_images or None
-        merged: dict[str, str] = {}
+        target = "movie" if mediainfo.type == MediaType.MOVIE else "tv"
+        if episode is not None:
+            target = "episode"
+        elif season is not None:
+            target = "season"
+        artwork = self.artwork
+        sources: dict[str, str] = dict(artwork.sources.items())
+        preferences = artwork.preferences.model_dump(exclude_defaults=True) if target in ("movie", "tv") else {}
+        single_source = frozenset(key for key, names in artwork.names.items() if names == ["source"])
+        providers = []
         for module in sorted(
             self.modulemanager.get_running_modules("metadata_img"),
             key=lambda x: x.get_priority(),
         ):
-            try:
-                result = module.metadata_img(
-                    mediainfo=mediainfo, season=season, episode=episode
-                )
-                if result and isinstance(result, dict):
-                    for name, url in result.items():
-                        merged.setdefault(name, url)
-            except Exception as err:
-                logger.error(f"获取 {module.get_name()} 图片失败：{str(err)}")
-        return merged or None
+            module_id = type(module).__name__
+            source = module_id.removesuffix("Module").lower()
+            preferred = tuple(
+                key.removeprefix(f"{target}_") for key, value in sources.items()
+                if value == source and key.startswith(f"{target}_")
+            )
+            result = self.run_module(
+                "metadata_img", _host_module=module_id, mediainfo=mediainfo, season=season, episode=episode,
+                preferred_artwork=preferred, artwork_preferences=preferences or None,
+            )
+            if isinstance(result, dict):
+                providers.append((source, result))
+        return select_artwork(providers, sources, target, season, single_source) or None
 
     @eventmanager.register(EventType.MetadataScrape)
     @_with_nfo_refresh_batch
@@ -1461,18 +1657,21 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
             overwrite: bool = False,
             season_number: Optional[int] = None,
             episode_number: Optional[int] = None,
+            video_stems: tuple[str, ...] = (),
     ) -> None:
         """
-        图片刮削
+        按来源、命名与写入策略生成目标，同一图片地址只下载一次。
+
+        :param current_fileitem: 当前媒体文件或目录
+        :param mediainfo: 已识别的媒体信息
+        :param item_type: 刮削层级
+        :param parent_fileitem: 已知父目录
+        :param overwrite: 是否强制覆盖允许写入的图片
+        :param season_number: 季号，特别篇为零
+        :param episode_number: 单集编号
+        :param video_stems: 电影目录中已列出的同级视频文件名主体
         """
-        if item_type == ScrapingTarget.EPISODE:
-            image_dict = self.metadata_img(
-                mediainfo=mediainfo, season=season_number, episode=episode_number
-            )
-        elif item_type == ScrapingTarget.SEASON:
-            image_dict = self.metadata_img(mediainfo=mediainfo, season=season_number)
-        else:
-            image_dict = self.metadata_img(mediainfo=mediainfo)
+        image_dict = self.metadata_img(mediainfo=mediainfo, season=season_number, episode=episode_number)
 
         if not image_dict:
             logger.info(f"未获取到 {item_type.value} 的图片信息，跳过图片刮削。")
@@ -1508,16 +1707,21 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 continue
 
             # 按配置生成季图片的根目录和季目录目标，再逐个应用刮削策略。
+            key = self._artwork_key(item_type, metadata_type)
+            names = None if is_4k_background else cast(Optional[list[str]], self.artwork.names.get(key))
             image_targets = self._get_target_fileitems_and_paths(
                 current_fileitem=current_fileitem,
                 item_type=item_type,
                 metadata_type=metadata_type,
                 filename_hint=image_name,
                 parent_fileitem=parent_fileitem,
+                names=names,
+                season_number=season_number,
+                video_stems=video_stems,
             )
 
-            # 扩展别名目标（如 backdrop→fanart, thumb→landscape）。
-            image_targets = self._expand_with_aliases(image_targets, item_type)
+            if not names:
+                image_targets = self._expand_with_aliases(image_targets, item_type)
 
             for base_item, image_path in image_targets:
                 if not image_path or not base_item.storage:
@@ -1532,6 +1736,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     image_path=image_path,
                     metadata_type=metadata_type,
                     directory_cache=directory_cache,
+                    exact_stem=bool(names),
                 )
                 if self._should_scrape(option, file_exists, overwrite):
                     pending_targets.setdefault(str(image_url), []).append(
@@ -2531,7 +2736,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                     if not path:
                         continue
                     with Image.open(path) as picture:
-                        mime = Image.MIME.get(picture.format)
+                        mime = Image.MIME.get(picture.format or "")
                         picture.verify()
                     if mime not in {"image/jpeg", "image/png", "image/webp"}:
                         continue
@@ -2836,10 +3041,12 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
         files = self.storagechain.list_files(fileitem=fileitem) or []
         is_bluray_folder = self.storagechain.contains_bluray_subdirectories(files)
 
-        if recursive and not is_bluray_folder:
-            for file in files:
-                if file.type == "dir" or not file.path or Path(file.path).suffix.lower() not in self.runtime_config.video_extensions:
-                    continue
+        videos = [
+            file for file in files
+            if file.type != "dir" and file.path and Path(file.path).suffix.lower() in self.runtime_config.video_extensions
+        ] if not is_bluray_folder else []
+        if recursive:
+            for file in videos:
                 success, message = self.scrape_metadata(
                     fileitem=file,
                     mediainfo=mediainfo,
@@ -2866,6 +3073,7 @@ class ScrapingChain(ChainBase, ConfigReloadMixin, metaclass=Singleton):
                 mediainfo=mediainfo,
                 item_type=ScrapingTarget.MOVIE,
                 overwrite=overwrite,
+                video_stems=tuple(Path(file.path).stem for file in videos if file.path),
             )
 
     def _handle_tv_scraping(

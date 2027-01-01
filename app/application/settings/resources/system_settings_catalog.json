@@ -136,6 +136,11 @@
       "group": "database",
       "source_file": "app/runtime/config.py"
     },
+    "APP_AGENT_ENABLE": {
+      "description": "APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项",
+      "group": "ai_agent",
+      "source_file": "app/runtime/config.py"
+    },
     "APP_DOMAIN": {
       "description": "域名 格式；https://movie-pilot.org",
       "group": "application",
@@ -247,7 +252,7 @@
       "source_file": "app/runtime/log.py"
     },
     "BIG_MEMORY_MODE": {
-      "description": "大内存模式",
+      "description": "大内存模式（受限容器内自动使用标准内存配置）",
       "group": "performance",
       "source_file": "app/runtime/config.py"
     },
@@ -641,6 +646,11 @@
       "group": "fanart",
       "source_file": "app/runtime/config.py"
     },
+    "FANART_IMAGE_DOMAIN": {
+      "description": "Fanart图片代理地址，非空时替换响应中 assets.fanart.tv 图片地址的域名，留空使用官方地址",
+      "group": "fanart",
+      "source_file": "app/runtime/config.py"
+    },
     "FANART_LANG": {
       "description": "Fanart语言",
       "group": "fanart",
@@ -837,7 +847,7 @@
       "source_file": "app/runtime/config.py"
     },
     "LOCAL_EXISTS_SEARCH": {
-      "description": "检查本地媒体库是否存在资源开关",
+      "description": "未指定媒体服务器时按整理目录和命名模板检查文件，不影响已配置的本地媒体库查重",
       "group": "subscriptions",
       "source_file": "app/runtime/config.py"
     },
@@ -889,6 +899,16 @@
     "MCP_API_TOKEN_WRITE_ENABLE": {
       "description": "是否允许全局 API_TOKEN 通过 MCP 入口执行写操作和敏感读取；关闭后全局令牌在 MCP 侧仅允许安全只读",
       "group": "authentication",
+      "source_file": "app/runtime/config.py"
+    },
+    "MDNS_ENABLED": {
+      "description": "启用电视端局域网自动发现，重启生效",
+      "group": "application",
+      "source_file": "app/runtime/config.py"
+    },
+    "MDNS_NAME": {
+      "description": "电视端局域网发现显示的实例名，重启生效",
+      "group": "application",
       "source_file": "app/runtime/config.py"
     },
     "MEDIASERVER_SYNC_INTERVAL": {
@@ -1217,12 +1237,12 @@
       "source_file": "app/runtime/config.py"
     },
     "SCRAP_IMAGE_ALIAS": {
-      "description": "是否为背景图和缩略图写入兼容别名文件；关闭后每张图片只写入来源名称",
+      "description": "是否为背景图和缩略图写入兼容别名文件，已指定文件名数组的类型仅写入所选名称",
       "group": "media_metadata",
       "source_file": "app/runtime/config.py"
     },
     "SCRAP_SEASON_IMAGE_TO_ROOT": {
-      "description": "季图片是否同时写入剧集根目录；关闭后仅写季目录，不清理已有图片",
+      "description": "未单独指定保存位置的季图片是否同时写入剧集根目录，关闭后仅写季目录，不清理已有图片",
       "group": "media_metadata",
       "source_file": "app/runtime/config.py"
     },
@@ -1656,6 +1676,11 @@
     "RssSites": {
       "description": "订阅站点范围",
       "enum_name": "RssSites",
+      "source_file": "app/schemas/types.py"
+    },
+    "ScrapingArtwork": {
+      "description": "影视刮削图片来源、文件命名、季图片保存位置与筛选偏好",
+      "enum_name": "ScrapingArtwork",
       "source_file": "app/schemas/types.py"
     },
     "ScrapingSwitchs": {

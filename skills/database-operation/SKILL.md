@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 24
+version: 28
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -246,11 +246,53 @@ and pass the flag only for an explicitly authorized repair.
 - Write boundary: Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. Never forge owners or use direct writes to claim another account's tasks.
 - Columns: `id`, `downloader`, `download_hash`, `owner_identity`, `history_id`
 
+### `localdirectory`
+- Purpose: Stores the direct children and original card contributions of each local media directory.
+- Useful queries: Checking directory counts and revision digests after an incremental refresh.
+- Write boundary: Use a library scan to rebuild these rows. Keep paths and binary metadata private.
+- Columns: `id`, `library`, `directory_id`, `parent_id`, `relative_path`, `digest`, `listing`, `cards`
+
+### `localindexstate`
+- Purpose: Tracks the committed generation and configuration scope of each local library.
+- Useful queries: Comparing the published generation with a completed scan.
+- Write boundary: Only the library synchronizer can advance this marker. Membership is checked separately.
+- Columns: `id`, `library`, `scope_key`, `fingerprint`, `generation`, `manifest`
+
+### `locallibraryrevision`
+- Purpose: Stores the last published directory fingerprint for each local library.
+- Useful queries: Checking whether an indexed library has a current snapshot after a refresh.
+- Write boundary: The synchronizer publishes these fingerprints and media rows together. Refresh the library to rebuild them.
+- Columns: `id`, `library`, `fingerprint`
+
+### `localmediaentry`
+- Purpose: Indexes local works, seasons and playable entries per library.
+- Useful queries: Checking parent relationships and counts for a published library.
+- Write boundary: Use authorized library APIs for member queries. Refresh the library to repair the index.
+- Columns: `id`, `library`, `item_id`, `work_id`, `parent_id`, `kind`, `provider`, `provider_id`, `title`, `original`, `initial`, `year`, `premiere`, `rating`, `modified`, `detail`
+
+### `localmediaversion`
+- Purpose: Links each file version to its local work, directory and classification evidence.
+- Useful queries: Checking version counts in an authorized library.
+- Write boundary: Keep paths private and let the server verify current membership and ratings before playback.
+- Columns: `id`, `library`, `version_id`, `item_id`, `work_id`, `directory_id`, `relative_path`, `modified`, `classification`, `nfo_stamp`
+
+### `localwatchrecord`
+- Purpose: Stores private local playback progress and resumable items by member.
+- Useful queries: Inspecting the authenticated member's resume counts and migration status.
+- Write boundary: Use the local playback APIs or the offline watch migration command. Direct writes can break session ordering and resume queries.
+- Columns: `id`, `username`, `item_id`, `updated`, `resumable`, `value`
+
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.
 - Useful queries: Authorized diagnostics of a user's MCP key ownership, expiry, or revocation status without disclosing digests.
 - Write boundary: Security-sensitive; create or revoke only through the authenticated /api/v1/mcp/keys API. Never insert keys, extend expiry, change ownership, or copy digests into login credentials.
 - Columns: `id`, `key_id`, `user_id`, `owner`, `name`, `key_prefix`, `secret_digest`, `read_only`, `scopes`, `created_at`, `expires_at`, `last_used_at`
+
+### `mediaserverfavorite`
+- Purpose: Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.
+- Useful queries: Checking or listing a user's favorited movies, series, seasons, or episodes across media servers.
+- Write boundary: Manage changes through the mediaserver favorite API endpoints so ownership and metadata snapshots stay valid.
+- Columns: `id`, `user_id`, `owner`, `server`, `server_type`, `item_id`, `item_type`, `media_type`, `title`, `year`, `link`, `use_cookies`, `created_at`
 
 ### `mediaserveritem`
 - Purpose: Stores the local index and canonical media identity projected from media-server libraries.
@@ -305,6 +347,18 @@ and pass the flag only for an explicitly authorized repair.
 - Useful queries: Diagnosing clone naming and ownership, inspecting what a plugin or one of its clones is configured with, or finding which instance currently overrides the global log level and until when.
 - Write boundary: Owned by the plugin instance, plugin configuration, and plugin log-level APIs; never edit rows directly.
 - Columns: `id`, `instance_id`, `source_plugin_id`, `plugin_name`, `plugin_desc`, `plugin_icon`, `is_default_target`, `is_enabled`, `log_level`, `log_expires_at`, `config_data`, `created_at`, `updated_at`
+
+### `pluginmarketitem`
+- Purpose: Stores the filter fields, public ranking metrics and card data of the latest plugin market snapshot.
+- Useful queries: Checking the visible catalog, filter matches or ordering after a refresh.
+- Write boundary: Recreated by market refresh. Never use these cached rows to authorize installation or an update.
+- Columns: `id`, `is_update`, `authors`, `name`, `search_text`, `author`, `labels`, `repo`, `repo_url`, `add_time`, `installs`, `rating`, `payload`
+
+### `pluginmarketsnapshot`
+- Purpose: Records the market configuration fingerprint, revision, publication time and global filter options.
+- Useful queries: Diagnosing stale or missing market results across restarts.
+- Write boundary: Published together with pluginmarketitem. Refresh the market to replace both tables.
+- Columns: `id`, `scope`, `revision`, `refreshed`, `options`
 
 ### `searchsession`
 - Purpose: Stores the page cursor and pending candidates of one unfinished subscription search task, without site credentials; removed when the task ends and purged after 14 days without updates.

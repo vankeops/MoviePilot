@@ -5,12 +5,16 @@ System API 外部能力的唯一启动组合根。
 from __future__ import annotations
 
 import asyncio
+import gzip
 import os
 import re
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+import zlib
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List
+from urllib.parse import urlparse
 
 import aiofiles
 from anyio import Path as AsyncPath
@@ -186,9 +190,37 @@ class _FileLogAdapter(SystemLogPort):
         except FileNotFoundError:
             return [], None
 
+    @staticmethod
+    def _read_log(path: Path, identity: os.stat_result) -> Iterator[bytes]:
+        """
+        打开后复核授权时的文件身份，轮转后不读替代文件，也不无限追随追加写入。
+        """
+        try:
+            with path.open("rb") as stream:
+                if not os.path.samestat(identity, os.fstat(stream.fileno())):
+                    return
+                if re.fullmatch(r".+[.]log[.][1-9][0-9]*[.]gz", path.name):
+                    # 仅处理归档器实际支持的尺寸，避免不受限地展开外部归档。
+                    if os.fstat(stream.fileno()).st_size != identity.st_size or identity.st_size > 64 * 1024 * 1024:
+                        return
+                    with gzip.GzipFile(fileobj=stream, mode="rb") as archive:
+                        remaining = 64 * 1024 * 1024
+                        while remaining and (chunk := archive.read(min(65536, remaining))):
+                            remaining -= len(chunk)
+                            yield chunk
+                    return
+                remaining = identity.st_size
+                while remaining and (chunk := stream.read(min(65536, remaining))):
+                    remaining -= len(chunk)
+                    yield chunk
+        except FileNotFoundError:
+            return
+        except (gzip.BadGzipFile, EOFError, zlib.error):
+            yield "\n[日志归档损坏，部分内容无法读取]\n".encode()
+
     def _collect_sync(self, name: str) -> list[LogFileData]:
         """
-        同步发现并读取最多十个主程序或指定插件日志。
+        同步发现最多十个已授权日志，只记录文件身份和当前长度。
         """
         normalized = str(name or "").strip().lower()
         subscription = re.fullmatch(r"subscriptions/([1-9][0-9]*)", normalized)
@@ -200,18 +232,26 @@ class _FileLogAdapter(SystemLogPort):
         if not directory.is_dir() or (subscription and directory.is_symlink()):
             raise LogNotFoundError(name)
         current = directory / prefix
-        backups = [
-            item
-            for item in directory.iterdir()
-            if item.is_file() and item.name.startswith(f"{prefix}.")
-        ]
-        backups.sort(key=lambda item: item.stat().st_mtime, reverse=True)
-        paths = ([current] if current.is_file() else []) + backups
+        # 轮转或压缩期间文件可能被替换，同一编号优先保留明文并只导出一份。
+        backups: dict[str, tuple[Path, os.stat_result]] = {}
+        for item in directory.iterdir():
+            if item != current and not item.name.startswith(f"{prefix}."):
+                continue
+            try:
+                if not item.is_file():
+                    continue
+                info = item.stat()
+            except FileNotFoundError:
+                continue
+            filename = re.sub(r"([.]log[.][1-9][0-9]*)[.]gz$", r"\1", item.name)
+            if filename == item.name or filename not in backups:
+                backups[filename] = (item, info)
+        paths = sorted(backups.items(), key=lambda row: (row[0] == prefix, row[1][1].st_mtime_ns), reverse=True)
         entries: list[LogFileData] = []
-        for path in paths[:_LOG_DOWNLOAD_LIMIT]:
+        for filename, (path, identity) in paths[:_LOG_DOWNLOAD_LIMIT]:
             if (subscription and path.is_symlink()) or not SecurityUtils.is_safe_path(base_path=root, user_path=path):
                 raise LogNotFoundError(name)
-            entries.append(LogFileData(name=path.name, content=path.read_bytes()))
+            entries.append(LogFileData(name=filename, chunks=partial(self._read_log, path, identity)))
         if not entries:
             raise LogNotFoundError(name)
         return entries
@@ -224,28 +264,115 @@ class _PluginMarketAdapter(PluginMarketPort):
 
     def __init__(self, settings: RuntimeSettingsService) -> None:
         """
-        保存代理与 User-Agent 设置提供器。
+        保存代理、GitHub 镜像与请求头设置提供器。
         """
         self._settings = settings
 
     async def fetch(self, url: str) -> MarketFetchResult:
         """
-        读取 Wiki 文本并把解析异常收敛为空仓库列表。
+        按镜像站、Contents API 与原始地址顺序读取 Wiki 文本。
+
+        镜像返回验证页或空清单时继续降级，全部失败后仍保留原有状态码合同。
         """
-        response = await AsyncRequestUtils(
-            ua=self._settings.get("USER_AGENT"),
-            proxies=self._settings.get("PROXY"),
-            timeout=30,
-            accept_type="text/plain,*/*",
-        ).get_res(url)
-        if response is None:
+        proxies = self._settings.get("PROXY")
+        last_response = None
+        for target_url, headers, bypass_proxy in self._wiki_routes(url):
+            request = self._wiki_request(
+                headers=headers,
+                proxies=proxies,
+                bypass_proxy=bypass_proxy,
+            )
+            try:
+                response = await request.get_res(target_url, raise_exception=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if response is None:
+                continue
+            last_response = response
+            if response.status_code == 200:
+                repos = extract_plugin_market_repos_from_wiki(response.text)
+                if repos:
+                    return MarketFetchResult(status_code=200, repos=repos)
+        if last_response is None:
             return MarketFetchResult(status_code=None, repos=[])
         repos = (
-            extract_plugin_market_repos_from_wiki(response.text)
-            if response.status_code == 200
+            extract_plugin_market_repos_from_wiki(last_response.text)
+            if last_response.status_code == 200
             else []
         )
-        return MarketFetchResult(status_code=response.status_code, repos=repos)
+        return MarketFetchResult(status_code=last_response.status_code, repos=repos)
+
+    def _wiki_routes(self, url: str) -> list[tuple[str, dict[str, str], bool]]:
+        """
+        返回 Wiki 清单的出口顺序：镜像站、Contents API、原始地址。
+
+        :param url: 已通过来源校验的 Wiki raw 地址
+        :return: 请求地址、附加请求头与是否绕过部署代理
+        """
+        routes: list[tuple[str, dict[str, str], bool]] = []
+        mirror = str(self._settings.get("GITHUB_PROXY") or "").strip()
+        if mirror:
+            if not mirror.endswith("/"):
+                mirror += "/"
+            if not mirror.startswith(("http://", "https://")):
+                mirror = f"http://{mirror}"
+            routes.append((f"{mirror}{url}", {}, True))
+        api_url = self._wiki_api_url(url)
+        github_headers = self._settings.get("GITHUB_HEADERS")
+        if api_url and isinstance(github_headers, dict) and github_headers.get("Authorization"):
+            routes.append(
+                (
+                    api_url,
+                    {**github_headers, "Accept": "application/vnd.github.raw"},
+                    False,
+                )
+            )
+        routes.append((url, {}, False))
+        return routes
+
+    @staticmethod
+    def _wiki_api_url(url: str) -> str | None:
+        """
+        将 raw.githubusercontent.com 的 Wiki 文件地址转换为 Contents API 地址。
+
+        :param url: 待转换的原始文件地址
+        :return: 可用的 Contents API 原文地址；无法推导时为 None
+        """
+        parsed = urlparse(url)
+        parts = [part for part in parsed.path.split("/") if part]
+        if (
+            parsed.scheme != "https"
+            or (parsed.hostname or "").lower() != "raw.githubusercontent.com"
+            or len(parts) < 4
+        ):
+            return None
+        owner, repo, branch, *path_parts = parts
+        path = "/".join(path_parts)
+        return f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
+
+    def _wiki_request(
+        self,
+        *,
+        headers: dict[str, str],
+        proxies: Any,
+        bypass_proxy: bool,
+    ) -> AsyncRequestUtils:
+        """
+        构造单个出口的 Wiki 请求客户端。
+
+        :param headers: 非空时使用的完整请求头，供 Contents API 携带认证
+        :param proxies: 部署代理设置
+        :param bypass_proxy: 是否跳过部署代理，供镜像站出口使用
+        """
+        if headers:
+            return AsyncRequestUtils(headers=headers, proxies=proxies, timeout=30, verify=True)
+        return AsyncRequestUtils(
+            ua=self._settings.get("USER_AGENT"),
+            proxies=None if bypass_proxy else proxies,
+            timeout=30,
+            accept_type="text/plain,*/*",
+            verify=True,
+        )
 
 
 class _ConfigurationEventAdapter(ConfigurationEventPort):
@@ -390,6 +517,7 @@ class _ReleaseCatalogAdapter(ReleaseCatalogPort):
                 response = await AsyncRequestUtils(
                     proxies=self._settings.get("PROXY"),
                     headers=self._settings.get("GITHUB_HEADERS"),
+                    verify=True,
                 ).get_res(self._RELEASES_URL)
             except Exception:
                 response = None

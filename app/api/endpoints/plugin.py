@@ -3,6 +3,7 @@
 """
 
 import asyncio
+import hashlib
 import mimetypes
 from typing import Annotated, Any, Dict, List, Mapping, Optional, cast
 from urllib.parse import urlsplit
@@ -26,6 +27,8 @@ from app.api.context import (
 from app.api.dependencies.auth import (
     get_current_active_superuser,
     get_current_active_superuser_async,
+    require_agent_access,
+    require_operation_token,
 )
 from app.api.dependencies.plugin import get_plugin_config_command
 from app.api.endpoints.pluginfolder import router as plugin_folders_router
@@ -90,6 +93,8 @@ from app.schemas.plugin import PluginSourceIdentity as _SchemaPluginSourceIdenti
 from app.schemas.plugin import PluginSourceInstallRequest as _SchemaPluginSourceInstallRequest
 from app.schemas.plugin import PluginSourceOptions as _SchemaPluginSourceOptions
 from app.schemas.plugin import PluginWidgetMetaItem as _SchemaPluginWidgetMetaItem
+from app.schemas.pluginmarket import PluginMarketPage as _SchemaPluginMarketPage
+from app.schemas.pluginmarket import PluginMarketQuery as _SchemaPluginMarketQuery
 from app.schemas.response import Response as _SchemaResponse
 from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import SystemConfigKey
@@ -252,6 +257,25 @@ async def all_plugins(
     return plugins if max_results is None else plugins[:max_results]
 
 
+@router.get("/market/page", summary="分页查询插件市场", response_model=_SchemaPluginMarketPage)
+async def market_page(
+    query: Annotated[_SchemaPluginMarketQuery, Query()],
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
+) -> _SchemaPluginMarketPage:
+    """
+    在可安装插件中筛选排序并分页，首屏额外返回全局选项与更新候选。
+
+    :param query: 市场筛选、排序、刷新和分页条件
+    :param _: 已认证的超级管理员
+    :return: 当前页、总数、快照标识和首屏信息
+    :raises HTTPException: 市场读取失败且无可复用快照时返回 HTTP 424
+    """
+    try:
+        return await get_plugin_catalog_query().market_page(query, get_plugin_rating_service())
+    except PluginMarketUnavailableError as error:
+        raise HTTPException(status_code=status.HTTP_424_FAILED_DEPENDENCY, detail=str(error)) from error
+
+
 @router.get("/installed", summary="已安装插件", response_model=List[str])
 async def installed(
     _: ApiPrincipal = Depends(get_current_active_superuser_async),
@@ -388,7 +412,7 @@ async def plugin_releases(
     summary="插件安装统计",
     response_model=_SchemaJsonObject,
 )
-async def statistic(_: _SchemaTokenPayload = Depends(verify_token)) -> Any:
+async def statistic(_: _SchemaTokenPayload = Depends(require_operation_token("plugin.statistics"))) -> Any:
     """
     插件安装统计
     """
@@ -655,7 +679,9 @@ def plugin_sidebar_nav(
     "/agent_pets", summary="获取插件 Agent 助手形象", response_model=List[_SchemaPluginAgentPet]
 )
 def plugin_agent_pets(
-    _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None
+    current_user: ApiPrincipal = Depends(require_agent_access),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
 ) -> Any:
     """
     聚合已启用 Vue 插件声明的 Agent 助手形象（get_agent_pets），供前端助手入口选择与挂载。
@@ -831,6 +857,47 @@ def reset_plugin(
     return _SchemaResponse(success=result.success, message=result.message)
 
 
+# 联邦入口摘要校验的最大文件字节数上限，避免非预期大文件被整块读入内存计算哈希
+_MAX_REMOTE_ENTRY_HASH_BYTES = 1024 * 1024
+
+
+async def _is_immutable_plugin_static_file(
+    plugin_file_path: AsyncPath,
+    stat_size: int,
+    current_version: Any,
+    requested_version: Optional[str],
+    requested_bundle_hash: Optional[str],
+) -> bool:
+    """
+    判断插件静态文件请求是否满足长期不可变私有缓存条件。
+
+    普通静态资源按当前插件版本匹配放行长期缓存，不读取文件内容；``remoteEntry.js`` 携带
+    ``b`` 摘要参数时，额外核对入口文件的短 SHA-256 摘要，防止同版本重构建或文件同步中途写入过期强缓存。
+
+    :param plugin_file_path: 已解析到源插件目录下的目标文件路径
+    :param stat_size: 目标文件的字节大小
+    :param current_version: 运行态插件当前版本号，未声明时为 None
+    :param requested_version: 请求查询参数 ``v``，未携带时为 None
+    :param requested_bundle_hash: 请求查询参数 ``b``，未携带时为 None
+    :return: 可下发 ``immutable`` 缓存头时返回 True，否则返回 False
+    """
+    version_matches = bool(
+        requested_version and current_version and requested_version == str(current_version)
+    )
+    if requested_bundle_hash is None:
+        return version_matches
+    if current_version and not version_matches:
+        return False
+    if (
+        not requested_bundle_hash
+        or plugin_file_path.name != "remoteEntry.js"
+        or stat_size > _MAX_REMOTE_ENTRY_HASH_BYTES
+    ):
+        return False
+    digest = hashlib.sha256(await plugin_file_path.read_bytes()).hexdigest()[:12]
+    return digest == requested_bundle_hash
+
+
 @router.get(
     "/file/{plugin_id}/{filepath:path}",
     summary="获取插件静态文件",
@@ -900,13 +967,18 @@ async def plugin_static_file(
     elif suffix == ".css" and not guessed_response_type:
         response_type = "text/css"
 
-    version = request.query_params.get("v")
-    current_version = manager.get_plugin_attr(runtime_id, "plugin_version")
-    versioned = bool(version and current_version and version == str(current_version))
-    cache_control = "private, max-age=31536000, immutable" if versioned else "private, no-cache"
+    stat_result = await plugin_file_path.stat()
+    is_immutable = await _is_immutable_plugin_static_file(
+        plugin_file_path=plugin_file_path,
+        stat_size=stat_result.st_size,
+        current_version=manager.get_plugin_attr(runtime_id, "plugin_version"),
+        requested_version=request.query_params.get("v"),
+        requested_bundle_hash=request.query_params.get("b"),
+    )
+    cache_control = "private, max-age=31536000, immutable" if is_immutable else "private, no-cache"
     response = FileResponse(
         str(plugin_file_path),
-        stat_result=await plugin_file_path.stat(),
+        stat_result=stat_result,
         media_type=response_type,
         headers={"Cache-Control": cache_control},
         filename=plugin_file_path.name,
@@ -1063,7 +1135,7 @@ def uninstall_plugin(plugin_id: str, _: ApiPrincipal = Depends(get_current_activ
     """
     plugin_manager = get_plugin_manager()
     try:
-        with plugin_manager.mutation(f"卸载插件 {plugin_id}"):
+        with plugin_manager.mutation(f"卸载插件 {plugin_id}", plugin_id):
             virtual_instance = plugin_manager.get_plugin_instance(plugin_id)
             source_instances = plugin_manager.get_plugin_source_instances(plugin_id)
             if not virtual_instance and source_instances:

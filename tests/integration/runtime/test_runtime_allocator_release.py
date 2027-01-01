@@ -151,6 +151,9 @@ def test_full_gc_releases_allocator_after_collect(monkeypatch):
     完整回收必须先归还 Python 对象，再归还分配器空闲页。
     """
     order: list[str] = []
+    monkeypatch.setattr(
+        "app.scheduler.maintenance.MemoryBackend.expire_regions", lambda: order.append("expired") or 2
+    )
     monkeypatch.setattr("app.scheduler.maintenance.gc.collect", lambda: order.append("collect") or 3)
     monkeypatch.setattr(
         "app.scheduler.maintenance.release_allocator_memory", lambda: order.append("release") or "jemalloc"
@@ -159,7 +162,7 @@ def test_full_gc_releases_allocator_after_collect(monkeypatch):
 
     SchedulerMaintenanceOwner.full_gc()
 
-    assert order == ["collect", "release"]
+    assert order == ["expired", "collect", "release"]
 
 
 def test_thread_cache_flush_uses_jemalloc(linux, monkeypatch):
@@ -258,3 +261,23 @@ def test_background_thread_is_a_no_op_without_jemalloc(linux, monkeypatch):
     _use_lib(monkeypatch, _FakeLib(malloc_trim=_FakeSymbol()))
 
     assert runtime_gc.configure_allocator_background_thread() is False
+
+
+def test_task_release_flushes_worker_before_purge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    扫描结束后先释放对象和工作线程缓存，再归还空闲页。平台回收异常不能覆盖原任务结果。
+    """
+    calls = []
+
+    def purge() -> None:
+        """
+        模拟分配器不可用。
+        """
+        calls.append("purge")
+        raise OSError("unsupported")
+
+    monkeypatch.setattr(runtime_gc.gc, "collect", lambda: calls.append("collect"))
+    monkeypatch.setattr(runtime_gc, "flush_thread_allocator_cache", lambda: calls.append("flush"))
+    monkeypatch.setattr(runtime_gc, "release_allocator_memory", purge)
+    runtime_gc.release_task_memory()
+    assert calls == ["collect", "flush", "purge"]

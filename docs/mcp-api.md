@@ -7,6 +7,7 @@
 后端按账号当前权限检查站点、下载、整理、文件和工作流操作。未配置子开关的旧账号继承大类权限。
 关闭子开关后，后续请求立即受限。身份无效返回 HTTP 401，账号缺少所需权限返回 HTTP 403。
 
+- 网页账号浏览 `/recommend/` 下的旧版榜单需要 `discovery.recommend` 或 `discovery.explore`。工作流权限 `manage.workflow` 也可读取 `/recommend/source`。访问 `/recommend/agent` 仍需 `discovery.recommend`。
 - 普通和流式资源搜索需要 `search.resource`。提交下载需要资源搜索或订阅权限，控制下载任务需要 `manage.downloading`。
 - 整理历史、整理队列和从历史重整需要 `manage.history`。从文件发起整理需要 `manage.filemanager`。工作流管理需要 `manage.workflow`。
 - 读取配置和编辑站点需要 `manage.site`。搜索、订阅和工作流中的站点选择器对无站点管理权限的账号只返回编号、名称和启用状态。
@@ -46,7 +47,7 @@
 调用 `POST /api/v1/subscribe/` 时，省略 `search_interval` 会继承识别后媒体类型的默认订阅规则。
 传入 1 至 8760 的整数可单独指定小时数，显式传入 `null` 则跟随系统周期。修改默认规则不影响已有订阅。
 
-### 订阅活动日期筛选（REST）
+### 订阅活动日期筛选与资源详情（REST）
 
 `GET /api/v1/subscribe/{id}/activity` 保留 `history`、`kind`、`days`、`before` 与 `limit`。
 需要精确查询本地日期时，使用带时区的起始时间（`since`）和截止时间（`until`），两者必须成对提供；
@@ -55,6 +56,11 @@
 服务端将边界归一化为 UTC 毫秒精度后再查询，响应分页对象增加
 `supports_date_filter: true`。该字段用于客户端判断后端能力，不新增 MCP operation；未提供边界时
 `days` 的旧行为不变。
+
+`GET /api/v1/subscribe/{subscription_id}/activity/{event_id}` 的 `details.resources[]` 记录本轮资源判断。
+如果搜索或刷新能确定排除资源的优先级规则组，`reason` 会包含组名。引擎提供逐档记录时，
+`priority_levels` 按检查顺序给出该组的档位 `priority`（从 1 开始）、当时的表达式 `expression`
+和条件判定 `reason`。历史记录、缺少明细的引擎或其他拒绝原因可省略该数组。
 
 ### 电视剧单集标识
 
@@ -128,6 +134,16 @@ Server 使用独立 SQL 表长期保存关系，不属于识别缓存清理范�
 
 
 **最短调用路径：**配置连接与密钥 → `initialize` → `notifications/initialized` → `tools/list` → `tools/call`。已有 MCP 客户端通常会自动完成初始化和工具发现，只需配置下表中的连接信息。
+
+### 插件市场分页
+
+管理员市场展示使用 GET /api/v1/plugin/market/page。page 从 1 开始，count 默认 20、上限 200。
+view 支持 available（默认）、all 和 updates。keyword 匹配插件标识、名称、描述、作者与标签，
+author、label、repo 可重复传入，组内任一匹配，组间同时匹配。本地仓库用 local:// 表示。
+sort_by 支持 count、average_rating、plugin_name、plugin_author、repo_url、add_time、latest 和 default。
+返回 items、total、revision 和 stale。首屏 options 包含 authors、labels、repos 和独立的 updates。
+revision 变化时从首页重查。refresh 重新投影当前索引，force 重新拉取上游。刷新失败时优先使用
+同一配置下的持久化快照并标记 stale。安装与来源选择仍使用实时库存。原 plugin.market 契约保持不变。
 
 ### 插件安装前说明入口
 
@@ -208,8 +224,13 @@ RSS 检查也会在订阅资源日志和活动中说明关联专辑或待确认�
 
 ### iOS 媒体流与电视剧选集
 
-`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目，新增可空
-`item_type`、`played`、`unplayed_count`。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
+本地媒体库作品图片沿用服务端返回的 `GET /api/v1/mediaserver/chapter-image` 地址。只在 `index=-1`（海报）、`-2`（背景）或 `-3`（剧照）时可附加 `poster_width=512`、`768` 或 `1280`。实际尺寸以返回图片为准。省略该参数、传入其他宽度或请求 Range 时沿用原图响应。缩略图不提供独立公开地址，每次按原资源权限校验。
+
+管理员通过 `GET /api/v1/mediaserver/local-libraries` 读取目录、成员、版本以及可选存储实例的名称和类型映射（`storages`、`storage_types`），使用同路径 POST 提交 revision 和 save、remove 或 refresh 操作。已有库使用原 id，新增时不传 id。save 传入 storage 实例编号和该存储内的绝对路径 root，省略 storage 时编辑保留原实例，新增默认使用 local。保存时可用 `cover_data` 提交纯 Base64 图片，省略或 null 保留原图，空字符串移除。配置返回 `cover_url`，媒体库列表优先使用 `image`，未设置时沿用 `image_list`。封面地址需要同源资源授权。刷新时携带 id 只扫描指定库及其合并组，省略或传空值则刷新全部。响应的 `scan` 包含当前进程最近任务的状态、进度、更新时间及变更和移除数量。收到排队回执后使用 GET 查询结果。接口不开放给渠道令牌。详见[本地媒体库](local-media-library.md)。
+
+`library.latest`（`GET /api/v1/mediaserver/latest`）为当前查询账号返回最新入库条目。
+本地媒体库通过 `year` 返回年份，缺失时从首映或首播日期提取。可选的 `overview` 返回本地 NFO 中的剧情简介，整剧使用整剧简介。`subtitle` 保留原副标题。
+条目的 `item_type`、`played`、`unplayed_count` 可为空。Emby/Jellyfin/Plex 的 Series/Season 未看集数只统计已有未看集，
 不统计缺集；电影没有集数角标。旧服务、字段缺失或不支持观看状态时保留 `null`，不可补零或据入库标记判定已看完。
 绑定凭据优先且失效不回退管理员，详情见 [媒体查询内容契约](media-server-query.md)。
 
@@ -256,9 +277,15 @@ Emby/Jellyfin 选择另一版本时，应先用该版本的媒体源 ID（即它
 使用普通 Bearer 登录请求该清单会签发短期资源 Cookie。App 将该 Cookie 限定到当前实例的
 媒体流路径后交给播放器，不把访问令牌放入网页桥或播放 URL。
 
-`GET /api/v1/mediaserver/stream?itemid=...` 需要资源 Cookie，支持单段 HTTP `Range`
-请求供播放器拖动进度；无效或多段范围返回 `416`。来自媒体详情、媒体库搜索和音乐匹配的
+原生播放器可用普通登录 JWT 作为 Bearer 请求 `GET` 或 `HEAD /api/v1/mediaserver/stream?itemid=...`。
+没有 Authorization 头时沿用资源 Cookie。显式身份无效时不会回退到浏览器中其他成员的 Cookie。
+该接口不接受固定 API 凭据或渠道令牌。此变化仅适用于媒体流，其他资源接口沿用原有认证规则。
+支持单段 HTTP `Range` 请求供播放器拖动进度。无效或多段范围返回 `416`。来自媒体详情、媒体库搜索和音乐匹配的
 媒体服务器条目优先通过对应服务器的原始文件流播放，无需 MoviePilot 挂载该服务器的媒体目录。
+飞牛影视在申请清单时选定可播放的原始文件并登记会话。必须使用返回的完整 `content_url`，
+保留 `play_session_id`，避免拖动时重复选版。上游登录信息保留在服务端，换源或会话失效后重新取清单。
+飞牛混合库支持 `item_type=Movie,Series,MusicAlbum` 等组合条件，返回飞牛已识别的匹配卡片。
+翻页请使用 `next_start_index`，它按过滤前的原始条目计算。
 Emby/Jellyfin 使用静态媒体流，Plex 使用原始文件部分，Navidrome 使用已签名音频流；
 未实现文件流的适配器回退本地文件。上游明确返回 `404`、`405`、`501`、网页/JSON，或不支持
 Range 时，也在发送响应前尝试本地回退；鉴权、服务器错误和 `416` 不触发该回退。
@@ -266,7 +293,12 @@ Range 时，也在发送响应前尝试本地回退；鉴权、服务器错误�
 容器部署时这些文件需要映射对应目录。文件票据不会匹配或改用媒体服务器中的同名条目。
 STRM 接受一行本地文件路径或 HTTP(S) 地址，不支持播放列表、嵌套 STRM、需要额外请求头的地址或 DRM。
 HTTP(S) 重定向逐跳校验；私有网络目标必须属于已配置的媒体服务器或存储主机。
-若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求；当前接口不转码。
+若上游不支持 Range 且无法本地回退，接口以 `501` 拒绝无法可靠跳转的请求。原画代理保留原始字节。
+
+Web 播放器请求外部服务器视频的 `stream-info` 时可带 `web_playback=1`。版本有有效时长（最长 12 小时）且 MP 的 FFmpeg 支持相应编码和滤镜时，清单附带 `compatible_url`。这是与原画共用服务器、版本和会话的 MP 同源自适应 HLS 地址，使用资源 Cookie 读取。进度上报沿用清单的原始 `media_source_id`，兼容播放时 `play_method` 为 `Transcode`。不传该参数的客户端、独立文件票据和音乐播放沿用原有清单。
+
+播放器按需请求 480p 或 720p 分片，MP 使用已验证的媒体服务器字节范围流或可读的本机视频，输出 H.264 和 AAC。上游必须支持有效的单段 Range 取流。每次取流均重新核对成员、条目、来源、版本和会话，清单地址不可跨会话复用。内建媒体库仍只提供已开启按需转码的分库版本。
+
 媒体服务器鉴权参数只保留在后端代理请求中，不进入 App 清单或网页桥。外挂字幕与 LRC 歌词仍只在
 MoviePilot 可读取同目录文件时返回，缺少本地挂载不影响媒体服务器原始流播放。
 `stream-info` 同时返回 `chapters: [{start_ms, title, image_url}]`：时间以毫秒计，严格递增，点击可直接跳转；无章节时为 `[]`。Emby/Jellyfin 系与 Plex 沿用条目详情请求获取章节，不额外探测视频文件。章节按当前 `media_source_id` 选择；非默认剪辑版本缺少独立章节时不复用默认版本时间。当前 `image_url` 为 `null`，不返回含服务器凭据的上游图片地址。
@@ -300,6 +332,9 @@ ID 使用查询参数以兼容 Plex `/library/metadata/...` 条目路径。
 持有者。有在途变更或钩子时 `ready=false`，准备态数量仍由 `pending_count` 独立表达。
 插件变更竞争共享执行权时在副作用前明确拒绝；安装的逐插件或启动准入最多等待五秒。
 调用方超时、取消或停机超时不会终止第三方同步钩子，执行权、实例及数据库保留到真实结束。
+单插件操作的 `close`/`stop_service` 超过 30 秒仍未返回时，只隔离该插件：其它插件的配置保存与清理、
+重载、启停、安装和卸载可以逐个执行，影响全部插件的操作仍被拒绝，摘要继续报告卡住的钩子。
+该钩子返回时若仍有其它插件在变更，原操作不再继续卸载或加载，插件标记为加载失败，需稍后重新重载。
 遇到执行结果未知时先只读检查此摘要及插件实际状态，不能仅凭超时重复提交变更。
 
 ### 插件配置替换防护
@@ -387,6 +422,22 @@ CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协
 `GET /api/v1/message/agent/file/{file_id}` 只允许附件所有者下载。登记有效期为六小时，实例保留最近的 256 条登记。
 附件文件已清理、登记过期或请求人无权读取时，下载返回 `404`，消息文本仍可从会话读取。
 
+### 已保存规则组的逐档测试
+
+`filter.test` 对应 `GET /api/v1/system/ruletest`。将 `title`、`rulegroup_name`、可选的
+`subtitle` 和 `trace=true` 放入 `query`。服务端识别媒体后，调用与订阅匹配相同的
+`filter_torrents`。Rust 或 Python 在本次过滤中记录实际执行的档位，返回 `data.levels`。
+每项包含从 1 开始的 `priority`、原始档位表达式
+`expression`、`status`、`reason` 和按求值顺序去重的 `rule_ids`。首次命中的档位标为
+`matched`，之前未命中的档位标为 `failed`，后续档位标为 `skipped`。媒体类型或分类
+不适用时跳过整组。短路分支不会执行。测试资源仅含标题和副标题，其余种子字段使用默认值。
+
+逐档测试完成时 `success=true`，全部未命中或全部跳过均返回 `matched=false` 和
+`priority=null`。未找到组、媒体识别或过滤执行失败时返回 `success=false`。省略
+`trace` 时沿用原过滤调用及其失败语义，响应省略 `levels`。旧版 Rust 扩展只能提供最终结果，
+插件也可能返回独立候选或改动待筛选的资源和组。此时 `levels` 可能为空或省略。逐档测试中，
+插件选中资源但未指定优先级时，返回 `matched=true` 和 `priority=null`。
+
 ### 资源搜索诊断
 
 Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` 事件增加可选
@@ -427,13 +478,13 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 ### 大集合查询窗口
 
 `POST /api/v1/media/status` 接受 1 至 50 个媒体身份/标题/年份/季号查询，按输入顺序返回
-`item_id`、对应本地缓存记录中的精确服务器名称 `server`、`subscribed` 与已确认身份的各季订阅模式 `seasons`。查询使用本地媒体库和
-当前用户可见订阅，不调用外部媒体服务器，不返回完整订阅表。影视入库查询未命中时，
-查询缓存或中心服务已有的 TMDB 关系，使用目标类型、ID 和季号再次查本地媒体库，
-不执行名称匹配或读取完整媒体详情。目标季未知时保留请求季约束，不用其它季代替。
-订阅原生身份未命中时，复用媒体身份转换查询共同 TMDB 身份；同一请求内复用订阅快照和转换结果。
-转换可能读取外部元数据，失败后仍保留标题、年份提示回退。普通用户仍受 owner 限制，
-音乐按实体类型隔离。该界面专用批量端点不新增 Agent 操作。
+`item_id`、对应本地缓存记录中的精确服务器名称 `server`、`subscribed` 与已确认身份的各季订阅模式 `seasons`。查询只读本地媒体库和
+当前用户可见的活动订阅，每批各读取一次候选列，按需跳过空集合。普通用户按已认证的账号身份过滤，
+音乐按实体类型隔离。影视可以复用本机尚未过期的 TMDB 关系，入库匹配按目标类型、标识和季号查询，
+目标季未知时保留请求季约束。订阅优先检查原生身份，再按已有的共同 TMDB 身份确认，最后保留标题、
+类型和年份的提示回退。标题回退不产生季模式。缓存未命中时不会请求中心、等待在途转换或读取外部详情，
+没有可用映射且标题不同的跨来源记录可能暂时无法确认。详情页主动查找和订阅创建仍可执行完整转换。
+该界面专用批量端点不新增 Agent 操作。
 
 `subscription.find` 也先按原生身份、再按共同 TMDB 身份查找；可通过 `episode_group`
 限定剧集组。创建影视订阅时，同用户、同类型、同季和同剧集组的跨源身份若已确认等价，
@@ -486,6 +537,80 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 扩展使用独立的有限期只读 Bearer 通过 `/api/v1/widget/snapshot` 刷新主体快照，超级管理员还可通过 `/api/v1/widget/plugins` 与 `/api/v1/widget/plugins/{plugin_id}` 只读刷新插件桌面小组件。
 该凭据不适用于普通 REST/MCP，小组件接口也不加入 Agent 工具目录；
 详见[授权、权限与快照协议](widgets.md)。主登录凭据不得交给系统扩展。
+
+### 影视刮削图片
+
+管理员可通过 `config.system.get` 或 `GET /api/v1/system/settings/describe/ScrapingArtwork` 读取配置。
+响应中的 `setting_key` 和 `revision` 标识服务支持此项，首次读取的 `value` 可以为 `null`。
+旧服务可能对未知的 `system/setting/{key}` 返回空值，客户端应通过 `describe` 识别能力。
+REST 响应中 `data.definition.value_schema.properties` 暴露 `names`、`preferences` 和 `season_locations` 能力，首次读取可据此构建文件名多选、图片筛选和季图位置多选。
+
+使用 `config.system.update` 或 `POST /api/v1/system/settings` 保存完整配置。以下示例让电影、整剧和季海报优先取 TMDB，整剧 Logo 优先取 Fanart。
+
+```json
+{
+  "setting_key": "ScrapingArtwork",
+  "operation": "replace",
+  "expected_revision": "<读取返回的 revision>",
+  "value": {
+    "sources": {"movie_poster": "themoviedb", "tv_poster": "themoviedb", "season_poster": "themoviedb", "tv_logo": "fanart"},
+    "names": {
+      "movie_poster": ["poster", "video-poster"],
+      "movie_backdrop": ["source"],
+      "tv_thumb": ["thumb", "landscape"],
+      "season_thumb": ["thumb", "landscape"],
+      "episode_thumb": ["video-thumb"]
+    },
+    "season_locations": {"season_poster": ["season", "root"], "season_banner": ["root"], "season_thumb": ["season"]},
+    "preferences": {"poster_resolution": "high", "backdrop_resolution": "1080p", "textless_backdrop": true}
+  }
+}
+```
+
+- `sources` 支持 `movie_` 和 `tv_` 下的 `poster`、`backdrop`、`logo`，以及 `season_poster`。取值为 `themoviedb` 或 `fanart`，首选模块关闭、当前刮削来源不适用或缺少图片地址时，按可用模块顺序补缺。指定类型按逻辑图片择一，普通背景和 4K 背景分别保留。省略键沿用模块合并顺序，清空 `sources` 可恢复全部来源默认值。
+- `merge_dict` 浅合并顶层字段，变化的 `sources`、`names`、`season_locations` 或 `preferences` 要提交完整子对象。写入使用读取时的 `expected_revision`，成功后采用回执的 `saved_value`、`revision`。HTTP 409 表示配置已变化，应重新读取并合并本次编辑。
+- 跳过、仅补缺、覆盖继续使用 `ScrapingSwitchs`，按来源图片类型判断。统一编辑缩略图策略时同时提交同层级的 `thumb` 和 `landscape`。兼容别名仅用于普通背景和缩略图。Fanart 刮削按 `FANART_LANG` 顺序选图，同语言优先点赞多的图片。选择 TMDB 后可用 `TMDB_LOCALE` 设置语言，`TMDB_SCRAP_ORIGINAL_IMAGE` 控制原语言图片优先。
+
+#### 文件命名
+
+`names` 各项只接收非空数组。服务按选择顺序去重，逐个名称、逐个目录判断补缺，同一地址下载一次。省略键时继续应用 `SCRAP_IMAGE_ALIAS`，前端以“沿用默认设置”表示继承；该界面选项不写入名称数组。`source` 只能单选，按实际选中来源的默认名称写入一份。
+
+| 设置键 | 数组允许的名称 | 支持单选 source |
+| --- | --- | --- |
+| `movie_poster` | `poster`、`folder`、`cover`、`movie`、`video`、`video-poster` | 否 |
+| `movie_backdrop`、`tv_backdrop` | `backdrop`、`fanart` | 是 |
+| `movie_logo`、`tv_logo` | `logo`、`clearlogo` | 是 |
+| `movie_banner` | `banner` | 否 |
+| `movie_thumb`、`tv_thumb` | `thumb`、`landscape` | 是 |
+| `movie_clearart` | `clearart` | 否 |
+| `movie_disc` | `disc`、`cdart` | 是 |
+| `tv_poster`、`season_poster` | `poster`、`folder`、`cover` | 否 |
+| `season_banner` | `banner` | 否 |
+| `season_thumb` | `thumb`、`landscape` | 否 |
+| `season_backdrop` | `backdrop`、`fanart` | 否 |
+| `episode_thumb` | `video`、`video-thumb` | 否 |
+
+电影的背景、标志、横幅、缩略图、透明艺术图和光盘图在数组中还可为表内名称加 `video-` 前缀。例：`Film.2025.mkv` 的 `video` 和 `video-fanart` 对应 `Film.2025` 和 `Film.2025-fanart`，扩展名由实际图片内容决定。初始化电影目录时按同级视频逐个展开，蓝光原盘或无视频目录使用目录名。NFO 和独立的 `background` 图片沿用各自的规则。
+
+#### 季图片保存位置
+
+`season_locations` 可逐项提交 `season_poster`、`season_banner`、`season_thumb`、`season_backdrop`。每项为包含 `season`（季目录）、`root`（剧集根目录）或两者的非空数组，重复值按首次出现顺序去重。停用图片通过 `ScrapingSwitchs` 的跳过策略设置。
+
+内置来源提供季海报、横幅和缩略图。`season_backdrop` 用于插件返回季背景图的扩展场景，图片清单需提供 `backdrop` 或 `fanart` 类型；内置规则表和文件预览展示前三类季图。
+
+- 显式位置覆盖该类型的 `SCRAP_SEASON_IMAGE_TO_ROOT` 默认行为。省略该类型时，季目录照常写入，旧开关开启则为带季前缀的来源图增加根目录副本。开关默认开启。仅写剧集根目录时显式提交 `["root"]`。
+- 两个目录共用 `names`。季目录海报允许 `poster`、`folder`、`cover` 多选，根目录海报固定写一份 `poster`。横幅使用 `banner`，缩略图支持 `thumb`、`landscape` 多选，背景支持 `backdrop`、`fanart` 多选。
+- 根目录统一加 `season01-` 等季前缀，普通季号至少两位，特别篇使用 `season-specials-`。来源未带前缀时，显式根目录位置使用本次刮削季号生成前缀。无法获得根目录时保留已选择的季目录目标。
+- 名称数组只写所选名称。省略名称的类型继续遵循 `SCRAP_IMAGE_ALIAS` 和原图片类型的写入策略。仅补缺逐目录判断，显式名称逐个补缺，已有图片扩展名与大小写差异均可识别。
+- 省略名称时，兼容别名用于季目录的通用文件名，根目录副本保留一份带季前缀的来源名。需要两处均写 `thumb`、`landscape` 等多份文件时，显式提交名称数组。
+
+#### 图片筛选
+
+`preferences` 仅筛选电影和整剧的现有候选，来源顺序由 `sources` 决定。每个来源在已有数据中选择一张，缺少匹配信息时回退到默认选图。筛选过程不会发起额外请求或下载图片探测尺寸。
+
+- `poster_resolution` 默认为 `default`，`high` 优先选宽高已知且像素面积最大的海报。
+- `backdrop_resolution` 默认为 `default`，`1080p` 选择宽高至少为 1920×1080 且未达到 4K 的普通背景图，`4k` 选择至少 3840×2160 的普通背景图。
+- `textless_backdrop` 默认为 `false`。开启后，在首选分辨率的候选中优先选带无文字语言标记的图片，如 TMDB 的 `iso_639_1: null` 或 Fanart 的 `lang: "00"`。分辨率无匹配时，在全部候选中按同一规则查找。缺少语言字段表示未知。
 
 ### 通知文字模板管理
 
@@ -904,13 +1029,15 @@ FUSE 重挂载仅设备号变化时，同路径文件的 inode、大小、类型
   - 写操作及非只读副作用工具还会同步写入 `agentinvocation` 持久回执（含 `invocation_id`、归因后的 `session_id`、参数摘要与终态）。
   - 本地网页登录的超级管理员可通过 `GET /api/v1/mcp/audit` 倒序检索审计记录（支持 `only_writes`、`auth_mode`、`tool_name`、`operation_id`、`client_id`、`session_id`、`outcome`、`since`、`limit` 筛选）；该接口仅面向本地网页超管，不开放给 `API_TOKEN`、个人 MCP 密钥或渠道令牌，也不增加 MCP operation。
 - 个人 MCP 密钥在每次请求时实时核验有效期、不可变账号身份、账号启用状态与最新网页权限，并支持按密钥收敛权限（`read_only` 只读模式与 `scopes` 分类子集，取账号实时权限与密钥范围的交集，只收敛不提权）：
-  - 普通用户的个人密钥以及开启 `read_only` 或限定 `scopes` 的降权密钥（即使归属超级管理员）仅暴露受实时权限约束的 `moviepilot_api`，其 `oneOf` 合同与 `operation_id` 枚举按有效权限（及只读约束）裁剪，并在执行时复核；下载器/媒体服务器/数据库原生工具、宿主机工具和未声明非管理员权限的插件工具不可见且不可调用。
+  - 普通用户的个人密钥以及开启 `read_only` 或限定 `scopes` 的降权密钥（即使归属超级管理员）仅暴露受实时权限约束的 `moviepilot_api`，其 `oneOf` 合同与 `operation_id` 枚举按有效权限（及只读约束）裁剪，并在执行时复核；下载器/媒体服务器/数据库原生工具、宿主机工具和插件工具不可见且不可调用。消息渠道 Agent 的插件工具能力声明由 `docs/agent-execution.md` 中的 `required_channel_scopes` 合同单独管理，不会改变 MCP 个人密钥的暴露范围。
   - 未降权的超级管理员个人密钥保留完整 MCP 工具能力，同时支持按客户端独立吊销与设置有效期。
   - 权限收紧、账号停用或密钥吊销后，下一次 MCP 请求立即失效；每把个人密钥受独立滑动窗口限流保护（默认 120 次/分钟，超限返回 HTTP `429` 与 `Retry-After`），并记录脱敏调用审计日志。
 - Streamable HTTP 入口校验浏览器 `Origin` 请求头：非浏览器客户端（无 `Origin`）直接放行，携带 `Origin` 时仅放行同源、本机回环到回环及已配置的 `APP_DOMAIN`，其余返回 HTTP `403` 防范 DNS Rebinding。
 - `tools/list` 与 `/mcp/tools` 为每个工具附带 MCP 行为提示注解 `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）；只读个人密钥或关闭 `MCP_API_TOKEN_WRITE_ENABLE` 时的 `moviepilot_api` 声明为 `readOnlyHint: true`。
 - 每个请求都需要认证，包括初始化、发现工具和终止会话。
 - 写操作的用户授权由调用方负责取得；不要假设 MCP 会弹出 MoviePilot 内置 Agent 的确认界面。使用全局 `API_TOKEN` 时，隐藏工具只收敛暴露面，不构成权限隔离。
+
+浏览器的 `GET /api/v1/subscribe/page` 默认返回完整分页。可选 `blocks=v1` 获取每 24 条记录一组的有序 `block_versions`。同一账号、相同分页和筛选排序条件下刷新时，可传 `blocks=v1.<版本1>.<版本2>`。版本在权限过滤和运行状态补齐后生成。`items` 依次返回有变化的整组，未变化的组沿用对应位置原数据，按最新版本数量及 `total` 丢弃尾部多余记录。缺少本地数据时重新请求完整分页。旧服务没有 `block_versions` 时按完整响应处理。
 
 REST 兼容集成接口 `GET /api/v1/subscribe/list` 使用 `X-API-KEY: <API_TOKEN>`，
 也接受 `?token=<API_TOKEN>`；缺失、错误凭据或绑定的管理员身份失效时返回 HTTP `401`。
@@ -1247,6 +1374,8 @@ Agent 仅在回答 MoviePilot 使用、配置、开发、故障或 PT 站点规�
 - 工作流恢复会重试失败节点及因失败跳过的节点，成功节点继续复用结果；文本 `content` 会随其他上下文完整恢复。编辑暂停工作流不会重新注册定时器，Cron 使用宿主调度时区；并行分支保存去重缓存时合并各自记录。
 - 更新工作流前先用 `workflow.get` 读取最新 `definition_revision`，并在 `workflow.update` 请求体传入 `expected_definition_revision`。版本过期返回 409；重新读取并核对草稿后再提交，不要自动盲重试。更新只替换请求中提交的定义字段，服务端保留运行状态和上下文。
 - 自定义过滤规则的新增、修改或删除遇到并发快照冲突时返回业务失败。先重新读取规则集合，再重新确认修改，不用旧集合覆盖已成功提交的配置。
+- 修改多条自定义规则或规则组时使用管理员专用 `filter.draft` 工作流。读取完整草稿和 `revision`，本地编辑后可调用 `filter.draft.check`。可选的 `check_groups` 按所选组名顺序模拟叠加，适用媒体范围内的组合提示见 `warnings`，允许保存。`complete=false` 或未知诊断表示部分条件无法判断。调用 `filter.draft.save` 时保留 `revision`，并且只提交完整的 `custom_rules` 或 `rule_groups` 集合之一。新增的确定冲突会拒绝本次一侧保存，另一侧的未保存草稿不会参与写入校验；已有冲突会标为 `legacy` 并允许无关变更。失败时检查响应 `data.code` 与 `data.diagnostics`，并发版本错误需先重读。
+- 检查与保存的 `warnings` 中，`rule_pattern_shadowed` 表示自定义正则被前档覆盖，`rule_logic_shadowed` 表示本档的所有逻辑分支都已被一个或多个前档覆盖。互斥组语义、未知诊断、优先级示例及分析预算详见[过滤规则说明](filter-rules.md)。
 - `search.torrents` 可能执行多轮站点搜索，工具等待上限为 300 秒；客户端应为此设置足够的超时。分页只限制返回结果，不会缩短搜索过程。
 
 ## 6. 处理结果、分页与失败恢复
@@ -1350,3 +1479,11 @@ REST 调用示例：
 
 
 渠道 SDK v1 及公开兼容接口的边界见[接入与兼容台账](channel-refactor/sdk-boundaries.md)。现有消息 HTTP 路径、API_TOKEN/登录认证及返回结构保留；来源明确时固定宿主 parser，省略来源只接受唯一规范结果，公开参数不能设置 SDK 信任标记或私有证明。成功响应代表任务提交，不代表成员已批准或业务操作已获授权。旧通知配置写入仍通过当前资源服务执行身份、revision 与权限保护。
+
+### 自有目录媒体库
+
+可选的 [本地媒体库](local-media-library.md) 复用现有 REST 媒体库浏览、详情、选版、播放、字幕、预览及进度接口。仅在当前账号获授权时，`/api/v1/mediaserver/clients` 列出 `type=local`、`name=MoviePilot Local`。沿用返回的条目和版本标识，清单内所有资源和分片均须独立携带同源授权。媒体源标识对客户端不透明，不从文件名拼接。SMB 分库可通过 `convert` 启用按需转换。可用时原画的 `compatible_source_id` 指向同一文件在 `media_sources` 中的自适应版本。无需第三方服务器账号。此入口不提供媒体文件写入或删除，也不增加 MCP 工具。
+
+本地视频的 `stream-info` 可返回 `completion_position_ms`，表示当前版本的片尾起点，无有效片尾章节时取总时长的 90%。首次到达此位置时可立即向 `POST /api/v1/mediaserver/progress` 上报实际进度，继续播放彩蛋时保持原会话。服务端根据已接受的进度标记已看、清除断点，客户端可重新查询季、整剧的 `unplayed_count` 与 `/mediaserver/playing`。音频和时长未知的版本省略此字段。
+
+发现页可使用 `POST /api/v1/media/status` 返回的 `server` 和 `item_id` 打开已授权条目。查询季集或播放地址时一并传递服务器名称。播放响应保留 `server_type`，本地库为 `local`。已登录用户通过 `GET /api/v1/mediaserver/wallpapers` 读取可见壁纸，匿名壁纸接口不返回本地库资源。

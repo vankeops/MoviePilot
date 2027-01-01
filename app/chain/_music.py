@@ -3,7 +3,7 @@
 """
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, cast
 
 from app.application.classification.reference import (
@@ -12,7 +12,7 @@ from app.application.classification.reference import (
 from app.application.configuration import get_configured_system_config
 from app.application.download.admission import SubscriptionDownloadGovernance
 from app.application.history import scoped_download_owner
-from app.application.subscription.activity import current_activity_run
+from app.application.subscription.activity import current_activity_run, filter_torrents_with_activity
 from app.application.subscription.contract import (
     SubscriptionRepository,
     SubscriptionSnapshot,
@@ -464,7 +464,7 @@ class MusicSubscribeMixin:
             self,
             subscribe: SubscriptionSnapshot,
             mediainfo: MusicInfo,
-            contexts: List[Context],
+            contexts: Iterable[Context],
     ) -> List[Context]:
         """
         按站点、音乐实体、订阅参数和优先级规则筛选并绑定下载上下文。
@@ -507,7 +507,8 @@ class MusicSubscribeMixin:
                 if activity and explain:
                     activity.resource(torrent, "rejected", explain(torrent, filter_params))
                 continue
-            filtered = host.filter_torrents(
+            filtered = filter_torrents_with_activity(
+                host.filter_torrents,
                 rule_groups=rule_groups,
                 torrent_list=[torrent],
                 mediainfo=mediainfo,
@@ -651,7 +652,7 @@ class MusicSubscribeMixin:
     def _match_music_subscribe(
             self,
             subscribe: SubscriptionSnapshot,
-            contexts: List[Context],
+            contexts: Iterable[Context],
             execution_context: Optional[SubscriptionExecutionContext] = None,
     ) -> None:
         """

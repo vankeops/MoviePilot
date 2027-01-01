@@ -7,12 +7,13 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
-import io
+import os
 import shutil
 import stat
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Optional, Protocol, Sequence, cast
@@ -246,6 +247,7 @@ class PluginPackageSourcePort(Protocol):
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         同步读取 GitHub 元数据或制品。
@@ -255,6 +257,7 @@ class PluginPackageSourcePort(Protocol):
         :param timeout: 每次请求超时，单位为秒，默认 60；None 沿用传输实现约定
         :param is_api: 是否为 API 请求；True 且未提供公开资产地址时跳过镜像
         :param mirror_url: 可选的公开 Release 资产地址，镜像匿名下载失败后回退原始地址
+        :param api_url: 可选 Contents API 原文地址，配置认证请求头时加入镜像与原始出口之间
         :return: 已读取内容的响应；所有传输策略均失败时返回 None
         """
 
@@ -266,6 +269,7 @@ class PluginPackageSourcePort(Protocol):
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         异步读取 GitHub 元数据或制品。
@@ -275,6 +279,7 @@ class PluginPackageSourcePort(Protocol):
         :param timeout: 每次请求超时，单位为秒，默认 60；None 沿用传输实现约定
         :param is_api: 是否为 API 请求；True 且未提供公开资产地址时跳过镜像
         :param mirror_url: 可选的公开 Release 资产地址，镜像匿名下载失败后回退原始地址
+        :param api_url: 可选 Contents API 原文地址，配置认证请求头时加入镜像与原始出口之间
         :return: 已读取内容的响应；所有传输策略均失败时返回 None
         """
 
@@ -750,6 +755,7 @@ class PluginPackageManager:
         shutil.copytree(
             checkpoint.plugin_dir,
             staging,
+            copy_function=SystemUtils.snapshot_copier(),
             ignore=shutil.ignore_patterns(*cls._COPY_IGNORE),
         )
 
@@ -794,9 +800,86 @@ class PluginPackageManager:
         await _await_thread_operation(self.activate_persistent_backup, checkpoint)
 
     @staticmethod
+    def __prepare_committed_cleanup(checkpoint: PluginPackageCheckpoint) -> None:
+        """
+        只处理本次已提交安装的旧备份和运行快照，拒绝指向其他位置的恢复材料。
+
+        :param checkpoint: 由安装过程或持久日志重建的快照
+        :raises ValueError: 快照路径与事务不符，或私有目录包含非预期条目
+        """
+        if os.name != "posix":
+            return
+        root = Path(get_runtime_setting("CONFIG_PATH"))
+        pid = checkpoint.plugin_id.lower()
+        tid = checkpoint.transaction_dir.name
+        transaction = root / "plugin_transactions" / tid
+        backup = root.resolve() / "plugins_backup" / pid
+        previous = backup.parent / f".{pid}.previous-{tid}"
+        if (
+            not pid or pid in (".", "..") or Path(pid).name != pid
+            or not tid or tid in (".", "..")
+            or checkpoint.transaction_dir != transaction
+            or checkpoint.persistent_backup_dir != backup
+            or checkpoint.backup_previous_dir != previous
+            or backup.resolve() != backup
+            or transaction.resolve() != root.resolve() / "plugin_transactions" / tid
+            or previous.resolve() != previous
+        ):
+            raise ValueError("插件恢复材料路径与安装事务不符")
+        if transaction.exists() and any(
+            item.name != "package" or not item.is_dir() for item in transaction.iterdir()
+        ):
+            raise ValueError("插件安装事务目录含有非预期条目")
+
+        # copytree 保留了来源目录的只读模式。共享挂载上即使容器内可写检查通过，
+        # 宿主也可能拒绝删除子项。全部核验后只为私有目录补所有者写位，不改文件。
+        with ExitStack() as handles:
+            pending: list[tuple[int, int]] = []
+            for directory in (previous, transaction):
+                if directory.exists():
+                    pending.extend(PluginPackageManager.__readonly_directories(directory, handles))
+            for fd, mode in pending:
+                os.fchmod(fd, mode | stat.S_IWUSR)
+
+    @staticmethod
+    def __readonly_directories(directory: Path, handles: ExitStack) -> list[tuple[int, int]]:
+        """
+        不跟随链接遍历旧树，保留已核验目录的描述符，避免按路径重新打开。
+
+        :param directory: 受控的旧备份或事务目录
+        :param handles: 统一释放目录描述符的上下文
+        :return: 需补写位的目录描述符和原始模式
+        """
+        def fail(error: OSError) -> None:
+            """
+            遍历失败时保留事务，禁止跳过子树。
+
+            :param error: 遍历时捕获的系统异常
+            """
+            raise error
+
+        pending = []
+        device = directory.parent.parent.stat().st_dev
+        for _, dirs, files, fd in os.fwalk(directory, onerror=fail):
+            info = os.fstat(fd)
+            if info.st_dev != device:
+                raise ValueError("插件恢复材料跨文件系统")
+            for name in dirs + files:
+                entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not (stat.S_ISDIR(entry.st_mode) or stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1):
+                    raise ValueError("插件恢复材料含有链接或特殊文件")
+            if not info.st_mode & stat.S_IWUSR:
+                saved = os.dup(fd)
+                handles.callback(os.close, saved)
+                pending.append((saved, stat.S_IMODE(info.st_mode)))
+        return pending
+
+    @staticmethod
     def finalize_persistent_backup(checkpoint: PluginPackageCheckpoint) -> None:
         """
-        数据库提交后清理上一份持久备份；重复调用保持幂等。
+        数据库提交后准备清理私有快照并移除旧持久备份，重复调用保持幂等。
+
+        :param checkpoint: 已提交事务的文件快照
         """
         staging = checkpoint.backup_staging_dir
         previous = checkpoint.backup_previous_dir
@@ -808,6 +891,7 @@ class PluginPackageManager:
             raise FileNotFoundError(
                 f"插件 {checkpoint.plugin_id} 的已提交持久备份不存在"
             )
+        PluginPackageManager.__prepare_committed_cleanup(checkpoint)
         if previous.exists():
             shutil.rmtree(previous, ignore_errors=False)
 
@@ -1055,14 +1139,21 @@ class PluginPackageManager:
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         通过外部来源客户端同步读取远端内容。
 
         :param mirror_url: 可选的公开 Release 资产地址，由来源客户端隔离镜像凭据
+        :param api_url: 可选 Contents API 原文地址，由来源客户端按认证状态加入降级
         """
         return self._require_source().request(
-            url, headers=headers, timeout=timeout, is_api=is_api, mirror_url=mirror_url
+            url,
+            headers=headers,
+            timeout=timeout,
+            is_api=is_api,
+            mirror_url=mirror_url,
+            api_url=api_url,
         )
 
     async def __async_request_with_fallback(
@@ -1072,14 +1163,21 @@ class PluginPackageManager:
         timeout: Optional[int] = 60,
         is_api: bool = False,
         mirror_url: Optional[str] = None,
+        api_url: Optional[str] = None,
     ) -> Any:
         """
         通过外部来源客户端异步读取远端内容。
 
         :param mirror_url: 可选的公开 Release 资产地址，由来源客户端隔离镜像凭据
+        :param api_url: 可选 Contents API 原文地址，由来源客户端按认证状态加入降级
         """
         return await self._require_source().async_request(
-            url, headers=headers, timeout=timeout, is_api=is_api, mirror_url=mirror_url
+            url,
+            headers=headers,
+            timeout=timeout,
+            is_api=is_api,
+            mirror_url=mirror_url,
+            api_url=api_url,
         )
 
     @staticmethod
@@ -1594,6 +1692,8 @@ class PluginPackageManager:
         :param dest_root: 文件落盘的根目录，未指定时直接写入插件运行目录
         :return: (是否成功, 错误信息)
         """
+        from app.adapters.system import archive
+
         if not file_list:
             return False, "文件列表为空"
 
@@ -1620,17 +1720,19 @@ class PluginPackageManager:
                     except ValueError as error:
                         return False, str(error)
                     logger.debug(f"正在下载文件：{item.get('path')}")
-                    res = self.__request_with_fallback(download_url,
-                                                       headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo))
+                    api_url = item.get("url")
+                    res = self.__request_with_fallback(
+                        download_url,
+                        headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo),
+                        api_url=api_url if isinstance(api_url, str) else None,
+                    )
                     if not res:
                         return False, f"文件 {item.get('path')} 下载失败！"
                     elif res.status_code != 200:
                         return False, f"下载文件 {item.get('path')} 失败：{res.status_code}"
 
                     # GitHub 文件列表同时承载 Python 源码和 wheel 等二进制制品，统一按原始字节写入
-                    file_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(file_path, "wb") as f:
-                        f.write(res.content)
+                    archive.save(res, file_path)
                     logger.debug(f"文件 {item.get('path')} 下载成功，保存路径：{file_path}")
                 else:
                     # 如果是子目录，则将子目录内容加入栈中继续处理
@@ -1753,6 +1855,7 @@ class PluginPackageManager:
             shutil.copytree(
                 plugin_dir,
                 staging_dir,
+                copy_function=SystemUtils.snapshot_copier(),
                 ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store")
             )
             if backup_dir.exists():
@@ -2211,8 +2314,16 @@ class PluginPackageManager:
         if res is None or res.status_code != 200:
             return False, f"下载资产失败：{res.status_code if res else '连接失败'}"
 
+        return self._extract_release(res, pid, dest_root)
+
+    def _extract_release(self, res: Any, pid: str, dest_root: Optional[Path]) -> tuple[bool, str]:
+        """
+        同异步安装共用校验、目标根解析及分块写入流程。
+        """
+        from app.adapters.system import archive
+
         try:
-            with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            with archive.open_archive(res) as zf:
                 infos = zf.infolist()
                 if not infos:
                     return False, "压缩包内容为空"
@@ -2226,9 +2337,7 @@ class PluginPackageManager:
                     if is_dir:
                         dest_path.mkdir(parents=True, exist_ok=True)
                         continue
-                    dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    with zf.open(info, 'r') as src, open(dest_path, 'wb') as dst:
-                        dst.write(src.read())
+                    archive.extract(zf, info, dest_path)
                     wrote_any = True
                 if not wrote_any:
                     return False, "压缩包中无可写入文件"
@@ -2286,6 +2395,8 @@ class PluginPackageManager:
         :param dest_root: 文件落盘的根目录，未指定时直接写入插件运行目录
         :return: (是否成功, 错误信息)
         """
+        from app.adapters.system import archive
+
         if not file_list:
             return False, "文件列表为空"
 
@@ -2312,18 +2423,20 @@ class PluginPackageManager:
                     except ValueError as error:
                         return False, str(error)
                     logger.debug(f"正在下载文件：{item.get('path')}")
-                    res = await self.__async_request_with_fallback(download_url,
-                                                                   headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo))
+                    api_url = item.get("url")
+                    res = await self.__async_request_with_fallback(
+                        download_url,
+                        headers=get_runtime_setting('REPO_GITHUB_HEADERS')(repo=user_repo),
+                        api_url=api_url if isinstance(api_url, str) else None,
+                    )
                     if not res:
                         return False, f"文件 {item.get('path')} 下载失败！"
                     elif res.status_code != 200:
                         return False, f"下载文件 {item.get('path')} 失败：{res.status_code}"
 
                     # GitHub 文件列表同时承载 Python 源码和 wheel 等二进制制品，统一按原始字节写入
-                    file_path = AsyncPath(resolved_path)
-                    await file_path.parent.mkdir(parents=True, exist_ok=True)
-                    async with aiofiles.open(file_path, "wb") as f:
-                        await f.write(res.content)
+                    file_path = resolved_path
+                    await _await_thread_operation(archive.save, res, file_path)
                     logger.debug(f"文件 {item.get('path')} 下载成功，保存路径：{file_path}")
                 else:
                     # 如果是子目录，则将子目录内容加入栈中继续处理
@@ -2403,6 +2516,8 @@ class PluginPackageManager:
         :param src: 源目录
         :param dst: 目标目录
         """
+        from app.adapters.system import archive
+
         if not await src.exists():
             return
 
@@ -2413,10 +2528,9 @@ class PluginPackageManager:
             if await item.is_dir():
                 await self._async_copytree(item, dst_item)
             else:
-                async with aiofiles.open(item, 'rb') as src_file:
-                    content = await src_file.read()
-                async with aiofiles.open(dst_item, 'wb') as dst_file:
-                    await dst_file.write(content)
+                async with aiofiles.open(item, 'rb') as src_file, aiofiles.open(dst_item, 'wb') as dst_file:
+                    while chunk := await src_file.read(archive.CHUNK):
+                        await dst_file.write(chunk)
 
     async def __async_install_dependencies_if_required(
         self,
@@ -2822,45 +2936,7 @@ class PluginPackageManager:
         if res is None or res.status_code != 200:
             return False, f"下载资产失败：{res.status_code if res else '连接失败'}"
 
-        try:
-            with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
-                infos = zf.infolist()
-                if not infos:
-                    return False, "压缩包内容为空"
-                dest_base = (
-                    dest_root if dest_root is not None
-                    else self._plugins_root() / pid.lower()
-                )
-                targets = self.__iter_release_zip_targets(zf, dest_base)
-                wrote_any = False
-                for info, dest_path, is_dir in targets:
-                    async_dest_path = AsyncPath(dest_path)
-                    if is_dir:
-                        await async_dest_path.mkdir(parents=True, exist_ok=True)
-                        continue
-                    await async_dest_path.parent.mkdir(parents=True, exist_ok=True)
-                    data = await asyncio.to_thread(
-                        self.__read_release_zip_member,
-                        zf,
-                        info,
-                    )
-                    async with aiofiles.open(dest_path, 'wb') as dst:
-                        await dst.write(data)
-                    wrote_any = True
-                if not wrote_any:
-                    return False, "压缩包中无可写入文件"
-            return True, ""
-        except Exception as e:
-            logger.error(f"解压 Release 压缩包失败：{e}")
-            return False, f"解压 Release 压缩包失败：{e}"
-
-    @staticmethod
-    def __read_release_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo) -> bytes:
-        """
-        在线程池读取并解压单个 Release 文件，避免阻塞事件循环。
-        """
-        with zf.open(info, "r") as source:
-            return source.read()
+        return await _await_thread_operation(self._extract_release, res, pid, dest_root)
 
     def sync_local(self, plugin_id: str, source_dir: Path) -> bool:
         """

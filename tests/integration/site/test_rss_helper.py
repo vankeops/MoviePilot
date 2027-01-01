@@ -7,6 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
+import app.application.rss as rss_module
 import app.chain.torrents as torrents_module
 from app.adapters.network.http import RequestUtils
 from app.adapters.system import rust as rust_accel
@@ -233,6 +234,73 @@ def test_rss_helper_extracts_labels_and_subtitle_in_both_parsers(engine):
     assert "labels" not in items[4]
 
 
+def test_rust_rss_path_does_not_build_a_second_lxml_tree(monkeypatch):
+    """
+    Rust 已返回显式副标题和标签时，RSS 快速路径不再重复创建 lxml XML 树。
+    """
+    xml = """<rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+      <channel><item>
+        <title>Clayface 2026</title>
+        <subtitle>泥面人 2026</subtitle>
+        <tags>官方,中字</tags>
+        <torznab:attr name="tag" value="特效" />
+        <link>https://example.com/1</link>
+      </item></channel>
+    </rss>"""
+
+    class FakeHttpPort:
+        """返回固定 RSS 文本的测试 HTTP 端口。"""
+
+        @staticmethod
+        def get(**_kwargs):
+            """返回成功的 RSS 响应。"""
+            return SimpleNamespace(
+                status_code=200,
+                content=xml.encode("utf-8"),
+                text=xml,
+                reason="OK",
+            )
+
+        @staticmethod
+        def decode_xml(response, **_kwargs):
+            """返回响应中的已解码 XML。"""
+            return response.text
+
+    class FakeBrowserPort:
+        """禁止该用例意外触发浏览器回退。"""
+
+        @staticmethod
+        def render(**_kwargs):
+            """报告不应发生的浏览器调用。"""
+            raise AssertionError("不应访问浏览器")
+
+    class RustParserPort:
+        """通过 Rust 适配器执行流式 RSS 解析。"""
+
+        @staticmethod
+        def parse(content, max_items):
+            """返回带显式扩展字段的 Rust 结果。"""
+            return rust_accel.parse_rss_items(content, max_items)
+
+    monkeypatch.setattr(
+        rss_module,
+        "_parse_xml_root",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("Rust RSS 快速路径不应二次解析 XML")
+        ),
+    )
+    configure_rss_ports(
+        http=FakeHttpPort(), browser=FakeBrowserPort(), parser=RustParserPort()
+    )
+    try:
+        items = RssHelper().parse("https://example.com/rss")
+    finally:
+        reset_rss_ports()
+
+    assert items[0]["subtitle"] == "泥面人 2026"
+    assert items[0]["labels"] == ["官方", "中字", "特效"]
+
+
 def test_extract_rss_torrent_metadata_handles_plain_and_rich_html_descriptions():
     """
     短文本描述保留为副标题，整页 HTML 详情不得污染副标题但应提取结构化标签与显式副标题行。
@@ -281,6 +349,78 @@ def test_extract_rss_torrent_metadata_handles_plain_and_rich_html_descriptions()
         "tags": "特效",
     })
     assert nested_labels == ["中字", "国语", "官方", "特效"]
+
+
+@pytest.mark.parametrize(
+    ("description", "expected"),
+    [
+        pytest.param(
+            '<p><a href="https://www.themoviedb.org/tv/223911">TMDB</a> · '
+            '<a href="https://movie.douban.com/subject/35679839/">豆瓣</a></p>',
+            None,
+            id="only-media-links",
+        ),
+        pytest.param(
+            '<p>仙逆 第173集 <a href="https://www.themoviedb.org/tv/223911">TMDB</a></p>',
+            "仙逆 第173集 TMDB",
+            id="subtitle-with-media-link",
+        ),
+        pytest.param(
+            '<a href="https://tracker.example/details.php?id=1">仙逆 第173集</a>',
+            "仙逆 第173集",
+            id="subtitle-linked-to-details",
+        ),
+    ],
+)
+def test_extract_rss_torrent_metadata_ignores_descriptions_with_only_media_links(description, expected):
+    """
+    仅含影视资料站链接的描述不是副标题，含正文或链接到种子详情页的描述应保留。
+
+    :param description: RSS 条目的原始描述
+    :param expected: 预期副标题；没有有效副标题时为 None
+    """
+    subtitle, labels = extract_rss_torrent_metadata({
+        "title": "Renegade Immortal S01E173 2023 2160p WEB-DL H265 DDP2.0-ADWeb",
+        "description": description,
+    })
+    assert subtitle == expected
+    assert labels == []
+
+
+def test_torrents_rss_logs_success_count(monkeypatch):
+    """
+    RSS 成功解析后应输出每个站点的种子条数，便于排查空结果和限流。
+    """
+    site = {
+        "id": 7,
+        "name": "测试PT站",
+        "domain": "https://tracker.example/",
+        "rss": "https://tracker.example/torrentrss.php",
+        "cookie": "c=1",
+        "ua": "TestUA",
+        "proxy": False,
+        "pri": 1,
+        "downloader": None,
+        "media_type": "movie",
+    }
+    sites_helper = Mock()
+    sites_helper.get_indexer.return_value = site
+    monkeypatch.setattr(torrents_module, "SitesHelper", lambda: sites_helper)
+    monkeypatch.setattr(
+        RssHelper,
+        "parse",
+        lambda *_args, **_kwargs: [
+            {"title": "Clayface 2026 2160p WEB-DL", "link": "https://tracker.example/1"},
+            {"title": "Clayface 2026 1080p WEB-DL", "link": "https://tracker.example/2"},
+        ],
+    )
+    info = Mock()
+    monkeypatch.setattr(torrents_module.logger, "info", info)
+
+    torrents = TorrentsChain().rss("tracker.example")
+
+    assert len(torrents) == 2
+    info.assert_any_call("站点 tracker.example RSS 获取到 2 条种子")
 
 
 def test_torrents_rss_populates_description_and_labels_for_filter_rules(monkeypatch):

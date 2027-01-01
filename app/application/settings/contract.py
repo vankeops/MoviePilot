@@ -31,6 +31,7 @@ from app.schemas.system import (
     MediaServerConf,
     NotificationConf,
     NotificationSwitchConf,
+    ScrapingArtwork,
     StorageConf,
     TransferDirectoryConf,
 )
@@ -525,6 +526,17 @@ SYSTEMCONFIG_CONTRACTS: dict[SystemConfigKey, _SystemConfigContract] = {
         Optional[dict[str, ScrapingPolicyValue]],
         operations=_OBJECT_OPERATIONS,
     ),
+    SystemConfigKey.ScrapingArtwork: _contract(
+        "scraping",
+        ScrapingArtwork,
+        operations=_OBJECT_OPERATIONS,
+        examples=({
+            "sources": {"movie_poster": "themoviedb"},
+            "names": {"movie_poster": ["poster", "video-poster"], "season_thumb": ["thumb", "landscape"]},
+            "season_locations": {"season_thumb": ["season", "root"], "season_banner": ["root"]},
+            "preferences": {"poster_resolution": "high", "textless_backdrop": True},
+        },),
+    ),
     SystemConfigKey.PluginInstallReport: _internal_contract(
         "telemetry", Optional[dict[str, JsonData]]
     ),
@@ -608,6 +620,8 @@ def _runtime_dependencies(key: str) -> tuple[str, ...]:
         return ("DOH_ENABLE",)
     if key in {"BANGUMI_API_DOMAIN", "BANGUMI_IMAGE_DOMAIN"}:
         return ("BANGUMI_PROXY_ENABLE",)
+    if key == "FANART_IMAGE_DOMAIN":
+        return ("FANART_ENABLE",)
     if key in {"WALLPAPER_IMAGE_URL", "CUSTOMIZE_WALLPAPER_API_URL"}:
         return ("WALLPAPER",)
     return ()

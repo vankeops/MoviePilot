@@ -372,6 +372,16 @@ class DownloadHistoryQueryPort(Protocol):
         """
         ...
 
+    def owned_task_keys(self, owner_identity: str, downloader: str | None) -> list[tuple[str, str]] | None:
+        """
+        只读绑定表的实例和哈希。超过一次定向查询的上限时返回 None，保留按下载状态查询。
+
+        :param owner_identity: 已认证的稳定账号身份
+        :param downloader: 可选的下载器名称
+        :return: 小规模候选键，空列表表示没有绑定
+        """
+        ...
+
     def get_owned_tasks(
         self, owner_identity: str, tasks: list[tuple[str, str]],
     ) -> dict[tuple[str, str], DownloadHistorySnapshot | None]:
@@ -576,6 +586,8 @@ class ManualTransferHistory:
     :param episode_detail: 手动整理指定的集数
     :param episode_offset: 手动整理使用的集数偏移表达式
     :param episode_part: 手动整理指定的分段标识
+    :param errmsg: 整理失败的可读错误说明；无错误时为 None
+    :param failure_stage: 整理失败发生的业务阶段，用于判断目标是否由本任务写入
     """
 
     id: int
@@ -596,6 +608,8 @@ class ManualTransferHistory:
     episode_detail: Optional[str]
     episode_offset: Optional[str]
     episode_part: Optional[str]
+    errmsg: Optional[str] = None
+    failure_stage: Optional[str] = None
 
 
 class TransferHistoryLookupRepository(Protocol):
@@ -656,6 +670,8 @@ class TransferHistoryLookupService:
             episode_detail=getattr(record, "episode_detail", None),
             episode_offset=getattr(record, "episode_offset", None),
             episode_part=getattr(record, "episode_part", None),
+            errmsg=record.errmsg,
+            failure_stage=record.failure_stage,
         )
 
 

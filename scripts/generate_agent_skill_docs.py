@@ -18,8 +18,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # 与对应 SKILL.md 同步维护，重新生成不能回退用户同步所需的版本。
-MOVIEPILOT_API_SKILL_VERSION = "88"
-DATABASE_OPERATION_SKILL_VERSION = "24"
+MOVIEPILOT_API_SKILL_VERSION = "93"
+DATABASE_OPERATION_SKILL_VERSION = "28"
 
 
 DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
@@ -105,6 +105,41 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. "
         "Never forge owners or use direct writes to claim another account's tasks.",
     ),
+    "localdirectory": (
+        "Stores the direct children and original card contributions of each local media directory.",
+        "Checking directory counts and revision digests after an incremental refresh.",
+        "Use a library scan to rebuild these rows. Keep paths and binary metadata private.",
+    ),
+    "localindexstate": (
+        "Tracks the committed generation and configuration scope of each local library.",
+        "Comparing the published generation with a completed scan.",
+        "Only the library synchronizer can advance this marker. Membership is checked separately.",
+    ),
+    "localmediaentry": (
+        "Indexes local works, seasons and playable entries per library.",
+        "Checking parent relationships and counts for a published library.",
+        "Use authorized library APIs for member queries. Refresh the library to repair the index.",
+    ),
+    "localmediaversion": (
+        "Links each file version to its local work, directory and classification evidence.",
+        "Checking version counts in an authorized library.",
+        "Keep paths private and let the server verify current membership and ratings before playback.",
+    ),
+    "localwatchrecord": (
+        "Stores private local playback progress and resumable items by member.",
+        "Inspecting the authenticated member's resume counts and migration status.",
+        "Use the local playback APIs or the offline watch migration command. Direct writes can break session ordering and resume queries.",
+    ),
+    "locallibraryrevision": (
+        "Stores the last published directory fingerprint for each local library.",
+        "Checking whether an indexed library has a current snapshot after a refresh.",
+        "The synchronizer publishes these fingerprints and media rows together. Refresh the library to rebuild them.",
+    ),
+    "mediaserverfavorite": (
+        "Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.",
+        "Checking or listing a user's favorited movies, series, seasons, or episodes across media servers.",
+        "Manage changes through the mediaserver favorite API endpoints so ownership and metadata snapshots stay valid.",
+    ),
     "mediaserveritem": (
         "Stores the local index and canonical media identity projected from media-server libraries.",
         "Checking library presence, server/library/path placement, and season information.",
@@ -161,6 +196,16 @@ DATABASE_TABLE_GUIDES: dict[str, tuple[str, str, str]] = {
         "Diagnosing clone naming and ownership, inspecting what a plugin or one of its clones is configured "
         "with, or finding which instance currently overrides the global log level and until when.",
         "Owned by the plugin instance, plugin configuration, and plugin log-level APIs; never edit rows directly.",
+    ),
+    "pluginmarketitem": (
+        "Stores the filter fields, public ranking metrics and card data of the latest plugin market snapshot.",
+        "Checking the visible catalog, filter matches or ordering after a refresh.",
+        "Recreated by market refresh. Never use these cached rows to authorize installation or an update.",
+    ),
+    "pluginmarketsnapshot": (
+        "Records the market configuration fingerprint, revision, publication time and global filter options.",
+        "Diagnosing stale or missing market results across restarts.",
+        "Published together with pluginmarketitem. Refresh the market to replace both tables.",
     ),
     "searchsession": (
         "Stores the page cursor and pending candidates of one unfinished subscription search task, without site "
@@ -336,6 +381,8 @@ def _field_suffix(schema: Mapping[str, Any]) -> str:
         suffix.append(f"minimum length `{schema['minLength']}`")
     if "minItems" in schema:
         suffix.append(f"minimum items `{schema['minItems']}`")
+    if "maxItems" in schema:
+        suffix.append(f"maximum items `{schema['maxItems']}`")
     return f"; {'; '.join(suffix)}" if suffix else ""
 
 
@@ -355,6 +402,20 @@ _MEDIA_TYPE_FIELD_VALUES: dict[tuple[str, str, str], str] = {
 # OpenAPI 无法表达的操作级 Agent 指引，在生成时追加到操作参数组之后，
 # 保证运行中的 Skill 包含这些指引，无需手动修改生成的 api/*.md。
 _OPERATION_NOTES: dict[str, list[str]] = {
+    "filter.draft": [
+        "- For each existing rule, copy its saved `id` to `original_id`. For each existing group, copy its saved `name` to `original_name`. Keep these values through renames. Omit them for new items. Removing an item from the snapshot deletes it on save.",
+    ],
+    "filter.draft.check": [
+        "- 在 check_groups 中按执行顺序传入最终组名可检查叠加过滤。组合提示见 warnings，仅对该顺序和适用范围生效。",
+        "- Check performs bounded static analysis only and does not write configuration. `complete=false` and `unknowns` mean the analyzer could not prove the expression; they do not indicate compatibility.",
+        "- Every edit, reorder, import, rename or deletion invalidates the previous result. Send the full current draft with its original identities and revision.",
+    ],
+    "filter.draft.save": [
+        "- Save submits exactly one complete collection: `custom_rules` or `rule_groups`. The `revision` still identifies the full snapshot returned by `filter.draft`. The transaction validates the submitted collection with the currently stored other collection, writes one side, and returns the current full state. An empty array clears the selected collection.",
+        "- Saving custom rules rewrites saved group references when a rule ID changes. Saving rule groups migrates saved settings and subscription references when a group is renamed or removed. Unsaved edits to the other collection remain local and do not participate in this save.",
+        "- New definite conflicts are rejected with `data.code=rule_conflicts` and `data.diagnostics`; old conflicts are retained with `legacy=true`.",
+        "- A 409 `revision_conflict` means another write changed the definitions; reread and reconcile before retrying. Never retry the stale full snapshot unchanged.",
+    ],
     "transfer.history.delete": [
         "- 失败历史的目标路径与目标快照均为空时，勾选目标删除会返回 `already_missing` 并继续删除记录；"
         "源文件仅在 `deletesrc=true` 时处理。持久失败任务仍须通过终态和结算版本校验，独立结算回执保留。",
@@ -464,6 +525,8 @@ _OPERATION_PURPOSE_NOTES: dict[str, str] = {
 
 _OPERATION_FIELD_NOTES: dict[str, list[str]] = {
     "library.latest": [
+        "- Local items use `year` for the release or premiere year and optional `overview` for the "
+        "movie or series synopsis from local metadata. `subtitle` remains a separate caption.",
         "- Items expose nullable `item_type`, `played`, and `unplayed_count` for the querying "
         "account. Emby/Jellyfin/Plex Series/Season counts mean existing unwatched episodes, "
         "never missing episodes. Movies have no episode count. Unsupported or absent state "
@@ -560,6 +623,26 @@ def _resolve_schema(
     return schema
 
 
+def _field_model_references(schema: Mapping[str, Any]) -> set[str]:
+    """
+    提取字段、数组元素及可选类型引用的本地模型，模型间递归由调用方去重。
+
+    :param schema: 一个字段或其子类型的 JSON Schema
+    :return: 需要在分类文档中展开的模型名称
+    """
+    names: set[str] = set()
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference.startswith("#/$defs/"):
+        names.add(reference.rsplit("/", 1)[-1])
+    items = schema.get("items")
+    if isinstance(items, Mapping):
+        names.update(_field_model_references(items))
+    for alternative in schema.get("anyOf", []):
+        if isinstance(alternative, Mapping):
+            names.update(_field_model_references(alternative))
+    return names
+
+
 def _render_api_docs() -> str:
     """
     生成全部 API 操作、参数和请求模型的完整契约。
@@ -569,6 +652,7 @@ def _render_api_docs() -> str:
     from app.agent.policy.api import API_OPERATION_ROUTES, API_OPERATION_SPECS
 
     specs = {spec.operation_id: spec for spec in API_OPERATION_SPECS}
+    referenced: set[str] = set()
     lines = [
         "## Operation Catalog",
         "",
@@ -677,6 +761,7 @@ def _render_api_docs() -> str:
                         f"API Skill field guidance is missing: {operation_id}.{bucket}.{name}"
                     )
                 raw_schema = resolved_bucket["properties"][name]
+                referenced.update(_field_model_references(raw_schema))
                 rendered.append(
                     f"`{name}{required_mark}` ({field_type}{_field_suffix(raw_schema)}): {description_text}"
                 )
@@ -687,25 +772,6 @@ def _render_api_docs() -> str:
         lines.append("")
 
     lines.extend(["### Referenced Body Models", ""])
-    referenced: set[str] = set()
-    for branch in schema["oneOf"]:
-        for bucket in ("path_params", "query", "body"):
-            bucket_schema = branch["properties"].get(bucket)
-            if not isinstance(bucket_schema, Mapping):
-                continue
-            resolved_bucket = _resolve_schema(bucket_schema, definitions)
-            for raw_schema in (resolved_bucket.get("properties") or {}).values():
-                if not isinstance(raw_schema, Mapping):
-                    continue
-                refs = [raw_schema.get("$ref")]
-                refs.extend(
-                    item.get("$ref")
-                    for item in raw_schema.get("anyOf", [])
-                    if isinstance(item, Mapping)
-                )
-                for reference in refs:
-                    if isinstance(reference, str) and reference.startswith("#/$defs/"):
-                        referenced.add(reference.rsplit("/", 1)[-1])
     pending = list(referenced)
     while pending:
         name = pending.pop()
@@ -715,18 +781,9 @@ def _render_api_docs() -> str:
         for raw_schema in (model.get("properties") or {}).values():
             if not isinstance(raw_schema, Mapping):
                 continue
-            references = [raw_schema.get("$ref")]
-            references.extend(
-                item.get("$ref")
-                for item in raw_schema.get("anyOf", [])
-                if isinstance(item, Mapping)
-            )
-            for reference in references:
-                if isinstance(reference, str) and reference.startswith("#/$defs/"):
-                    child = reference.rsplit("/", 1)[-1]
-                    if child not in referenced:
-                        referenced.add(child)
-                        pending.append(child)
+            children = _field_model_references(raw_schema) - referenced
+            referenced.update(children)
+            pending.extend(children)
 
     for name in sorted(referenced):
         model = definitions.get(name)

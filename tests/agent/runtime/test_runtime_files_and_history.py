@@ -523,7 +523,8 @@ async def test_message_ingress_separates_channels_and_sources(monkeypatch):
         _schedule_agent_session_clear=lambda *_args: None, _has_ai_prefix=lambda text: text.startswith("/ai"),
         _prepare_agent_files=lambda **_kwargs: [], post_message=lambda *_args, **_kwargs: None)
     for name in ("_message_session_service", "_get_or_create_session_id", "_bind_session_id",
-                 "_handle_ai_message", "_report_agent_submission_failure"):
+                 "_handle_ai_message", "_report_agent_submission_failure", "_agent_chat_allowed",
+                 "_ensure_agent_chat_available"):
         setattr(ingress, name, MethodType(getattr(MessageChain, name), ingress))
     if hasattr(MessageChain, "_session_user_key"):
         ingress._session_user_key = MessageChain._session_user_key
@@ -542,7 +543,7 @@ async def test_message_ingress_separates_channels_and_sources(monkeypatch):
     monkeypatch.setattr("app.chain.message.asyncio.run_coroutine_threadsafe", submit)
     for channel, source in [(NotificationChannel.Telegram, "one"), (NotificationChannel.Feishu, "one"),
                             (NotificationChannel.Telegram, "two"), (NotificationChannel.Telegram, "one")]:
-        assert ingress._handle_ai_message("/ai review", channel, source, "same", "review")
+        assert ingress._handle_ai_message("/ai review", channel, source, "same", "review", is_channel_admin=True)
         await asyncio.wrap_future(submitted[-1])
     identities = [item["session_id"] for item in received]
     assert len(set(identities[:3])) == 3
@@ -574,7 +575,8 @@ async def test_message_namespace_separates_real_agent_memory(monkeypatch):
         _prepare_agent_files=lambda **_kwargs: [], post_message=lambda *_args, **_kwargs: None,
         _session_user_key=MessageChain._session_user_key)
     for name in ("_message_session_service", "_get_or_create_session_id", "_bind_session_id",
-                 "_handle_ai_message", "_report_agent_submission_failure"):
+                 "_handle_ai_message", "_report_agent_submission_failure", "_agent_chat_allowed",
+                 "_ensure_agent_chat_available"):
         setattr(ingress, name, MethodType(getattr(MessageChain, name), ingress))
 
     async def graph(agent, streaming=False):
@@ -619,7 +621,7 @@ async def test_message_namespace_separates_real_agent_memory(monkeypatch):
         for text, channel, source in [("first private", NotificationChannel.Telegram, "one"),
                                       ("second private", NotificationChannel.Feishu, "two"),
                                       ("third private", NotificationChannel.Telegram, "one")]:
-            assert ingress._handle_ai_message("/ai " + text, channel, source, "same", "review")
+            assert ingress._handle_ai_message("/ai " + text, channel, source, "same", "review", is_channel_admin=True)
             await asyncio.wrap_future(submitted[-1])
             key = ingress._session_user_key("same", channel, source)
             session_id = ingress._user_sessions[key][0]
@@ -702,7 +704,8 @@ async def test_webagent_background_turns_preserve_display_history(tmp_path, monk
         save_display_snapshot=application.save_web_agent_display_snapshot,
         split_output=application.split_web_agent_output, create_background_task=create_task,
         source="web-agent", heartbeat_seconds=1)
-    monkeypatch.setattr(application.agent_application, "get_running_agent_manager", lambda: SimpleNamespace(process_message=process))
+    manager = SimpleNamespace(process_message=process)
+    monkeypatch.setattr(application.agent_application, "get_running_agent_manager", lambda: manager)
     monkeypatch.setattr(application.agent_application, "get_web_agent_type", lambda: object)
     user = SimpleNamespace(id=1, name="review", is_superuser=True)
     try:

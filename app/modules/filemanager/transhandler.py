@@ -35,6 +35,7 @@ from app.application.transfer.workflow import (
     TransferPlanningInput,
 )
 from app.domain.context import MediaInfo, MusicInfo
+from app.domain.meta.infopath import normalize_disc_folder_name
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.meta.variant import normalize_content_variant_key
@@ -80,27 +81,7 @@ class TransHandler:
         pass
 
     @staticmethod
-    def __normalize_disc_folder_name(value: Optional[str]) -> Optional[str]:
-        """
-        从 Disc、Disk、DVD 或 CD 标识中提取盘号并规范名称。
-
-        :param value: 待识别的分片或目录名；可为空
-        :return: Disc N 格式的盘片名；无匹配时返回 None
-        """
-        if not value:
-            return None
-        match = re.search(
-            r"(?:disc|disk|dvd|cd)[\s._-]*0*(\d{1,3})",
-            value,
-            re.IGNORECASE,
-        )
-        if not match:
-            return None
-        return f"Disc {int(match.group(1))}"
-
-    @classmethod
     def __get_tv_bluray_dir_path(
-            cls,
             rendered_path: Path,
             source_item: FileItem,
             meta: MetaBase,
@@ -113,20 +94,10 @@ class TransHandler:
         :param meta: 源元数据，优先使用 part 中的盘号
         :return: 季目录下的盘片目录；无法提取盘号时沿用源目录名或使用 Disc
         """
-        disc_folder = cls.__normalize_disc_folder_name(getattr(meta, "part", None))
+        disc_folder = normalize_disc_folder_name(getattr(meta, "part", None))
         if not disc_folder and source_item:
             source_name = source_item.name or (Path(source_item.path).name if source_item.path else "")
-            disc_folder = cls.__normalize_disc_folder_name(source_name)
-            if not disc_folder:
-                match = re.search(
-                    r"(?:^|[^A-Za-z0-9])S\d{1,3}D0*(\d{1,3})(?:[^A-Za-z0-9]|$)",
-                    source_name,
-                    re.IGNORECASE,
-                )
-                if match:
-                    disc_folder = f"Disc {int(match.group(1))}"
-            if not disc_folder:
-                disc_folder = source_name
+            disc_folder = normalize_disc_folder_name(source_name) or source_name
 
         return rendered_path.parent / (disc_folder or "Disc")
 
@@ -1170,6 +1141,7 @@ class TransHandler:
             target_oper: StorageBase,
             target_file: Path,
             transfer_type: str,
+            require_target_absent: bool = False,
     ) -> TransferOperationObservation:
         """
         保守观察传输结果，证据不足时禁止自动重放。
@@ -1184,6 +1156,7 @@ class TransHandler:
         :param target_oper: 目标严格查询适配器
         :param target_file: 已冻结目标文件路径
         :param transfer_type: move、copy、link、softlink 或 reflink
+        :param require_target_absent: 是否正在为覆盖创建独立暂存文件
         :return: 完成状态及文件证据；无法证明内容或查询失败时返回未知状态
         """
         if not fileitem.path:
@@ -1214,8 +1187,11 @@ class TransHandler:
         # 115 盘内操作包含复制/移动及改名。最终路径缺失不能排除中间副本已产生，
         # 包括旧版适配器留下的原名或编号副本，禁止据此自动重复复制。
         # 跨账号中转上传同样可能成功但索引不可见，不能据缺失最终路径重放。
+        storage_type = TransHandler.__storage_type(target_storage, target_oper)
+        # OpenList 暂存副本可能还在服务端排队，或已落在独立中转目录中。
+        openlist_staging = require_target_absent and storage_type in ("alist", "alistgo")
         if ((fileitem.storage == target_storage
-             and TransHandler.__storage_type(target_storage, target_oper) == "u115")
+             and (storage_type == "u115" or openlist_staging))
                 or (fileitem.storage != target_storage and fileitem.storage != "local" and target_storage != "local")):
             return TransferOperationObservation(
                 state=TransferOperationObservationState.UNKNOWN,
@@ -1414,6 +1390,7 @@ class TransHandler:
                 target_oper=target_oper,
                 target_file=target_file,
                 transfer_type=materialize_type,
+                require_target_absent=require_target_absent,
             ),
         )
         new_item = cls.__restore_step_item(materialized)
@@ -3023,7 +3000,8 @@ class TransHandler:
             r"|(jap|ja|jpn)[-_&]?eng|eng[-_&]?(jap|ja|jpn))[.\])\s])"
             r"|日本語|日語"
         )
-        _eng_sub_re = r"[.\[(\s]eng[.\])\s]"
+        # en 是常见单词，仅识别扩展名前以点分隔的末尾标记，避免误判片名中的 en。
+        _eng_sub_re = r"[.\[(\s]eng[.\])\s]|\.(?:en|english)\.[^.]+$"
 
         file_ext = f".{sub_item.extension}"
         new_file_type = ""

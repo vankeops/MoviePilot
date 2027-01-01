@@ -2,6 +2,12 @@ name: Build Synology SPK
 
 # MoviePilot 群晖套件（原生打包，不依赖 Docker）
 # 产物：moviepilot_<arch>_v<version>.spk，版本号取自 version.py
+#
+# 触发方式：
+#   1) 推送改动到 dev，且命中 spk/** 等打包相关路径时自动构建
+#      （workflow_dispatch 需要工作流先存在于默认分支，故 dev 上用 push 触发）
+#   2) 手动 workflow_dispatch（默认分支具备本文件后可用）
+#   3) 推送 vX.Y.Z 形式的 tag
 
 on:
   workflow_dispatch:
@@ -12,6 +18,15 @@ on:
         options: [x86_64, armv8]
         default: x86_64
   push:
+    branches:
+      - dev
+    paths:
+      - 'spk/**'
+      - '.github/workflows/spk.yml'
+      - 'version.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'scripts/local_setup.py'
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 

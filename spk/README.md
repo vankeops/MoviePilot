@@ -20,7 +20,7 @@ MoviePilot 后端要求 `Python >= 3.14`（`pyproject.toml`），DSM 自带环�
 ├── app/                                # 后端源码
 ├── app/application/site/*.so           # 站点资源（resources.v3，cp314）
 ├── public/                             # 前端（dist + node_modules + service.js）
-├── .venv/                              # Python 3.14 虚拟环境
+├── venv/                               # Python 3.14 虚拟环境（与 local_setup 默认目录一致）
 ├── .runtime/python/                    # python-build-standalone 解释器
 ├── .runtime/node/                      # Node 20.12.1
 └── scripts/                            # 官方 CLI 与安装脚本
@@ -46,7 +46,8 @@ ARCH=x86_64 \
 # 产物：out/moviepilot_x86_64_v<version>.spk
 ```
 
-CI 方式见 `.github/workflows/spk.yml`（workflow_dispatch 或推 `v*` tag 触发）。
+CI 方式见 `.github/workflows/spk.yml`：`workflow_dispatch`（需工作流先存在于默认分支）
+或向 `dev` 推送命中 `spk/**` 等路径的改动自动触发，也可推 `v*` tag。
 
 ## 版本约定
 

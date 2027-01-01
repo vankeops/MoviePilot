@@ -53,7 +53,7 @@ step "同步源码到 ${ROOT}"
 rsync -a --delete \
   --exclude '.git' --exclude 'spk' --exclude 'out' --exclude 'spkbuild' \
   --exclude 'tests' --exclude 'docs' --exclude '.github' \
-  --exclude '__pycache__' --exclude '*.pyc' --exclude '.venv' \
+  --exclude '__pycache__' --exclude '*.pyc' --exclude '.venv' --exclude 'venv' \
   --exclude '.runtime' --exclude 'public' --exclude 'frontend-dist' \
   "${SRC_DIR}/" "${ROOT}/"
 
@@ -70,21 +70,24 @@ PBS_BIN="$(uv python find "${PBS_PYTHON}")"
 printf '%s\n' "${PBS_BIN}" > "${ROOT}/.runtime/python-path.txt"
 
 # ---------- 4. venv + 依赖 ----------
-step "创建 venv 并安装依赖（路径 ${ROOT}/.venv）"
+step "创建 venv 并安装依赖（路径 ${ROOT}/venv）"
 cd "${ROOT}"
-uv venv --python "${PBS_BIN}" --seed .venv
-VIRTUAL_ENV="${ROOT}/.venv" uv sync --locked --no-dev --active
-"${ROOT}/.venv/bin/python" -c 'import app' >/dev/null 2>&1 || true
+# 目录名用 venv：scripts/local_setup.py 的子命令默认就是 ROOT/"venv"，
+# 换成 .venv 会让后面的 install-cjk 在另一个目录里找解释器。
+uv venv --python "${PBS_BIN}" --seed venv
+VIRTUAL_ENV="${ROOT}/venv" uv sync --locked --no-dev --active
+"${ROOT}/venv/bin/python" -c 'import sys; print("venv python:", sys.version)'
 
 # ---------- 5. CJK 全文检索扩展 ----------
 step "编译并验收 FTS5 CJK 扩展"
-"${ROOT}/.venv/bin/python" "${ROOT}/scripts/local_setup.py" install-cjk \
+"${ROOT}/venv/bin/python" "${ROOT}/scripts/local_setup.py" install-cjk \
+  --venv "${ROOT}/venv" \
   || printf 'WARN: CJK 扩展编译失败，中文搜索将回退到默认分词\n'
 
 # ---------- 6. 前端发布包 + 本地 Node 运行时 ----------
 step "安装前端 ${FRONTEND_VERSION}（Node ${NODE_VERSION}）"
 export npm_config_registry="${npm_config_registry:-https://registry.npmmirror.com}"
-"${ROOT}/.venv/bin/python" "${ROOT}/scripts/local_setup.py" install-frontend \
+"${ROOT}/venv/bin/python" "${ROOT}/scripts/local_setup.py" install-frontend \
   --version "${FRONTEND_VERSION}" --node-version "${NODE_VERSION}" \
   --config-dir "${ROOT}/config"
 
@@ -97,7 +100,7 @@ step "Node 运行时：${NODE_BIN}"
 # ---------- 7. 站点资源（resources.v3，cp314） ----------
 if [ -n "${RESOURCES_DIR:-}" ] && [ -d "${RESOURCES_DIR}/resources.v3" ]; then
   step "安装站点资源：${RESOURCES_DIR}/resources.v3"
-  "${ROOT}/.venv/bin/python" "${ROOT}/scripts/local_setup.py" install-resources \
+  "${ROOT}/venv/bin/python" "${ROOT}/scripts/local_setup.py" install-resources \
     --resource-dir "${RESOURCES_DIR}/resources.v3" \
     || printf 'WARN: 站点资源安装失败，站点功能将不可用\n'
 else
@@ -112,7 +115,7 @@ rm -rf "${ROOT}/config/logs" "${ROOT}/config/temp" "${ROOT}/config/cache" 2>/dev
 rm -rf "${ROOT}/.git" "${ROOT}/spk" 2>/dev/null || true
 
 # 关键自检：venv 解释器必须可在安装路径下解析
-"${ROOT}/.venv/bin/python" -c 'import sys, app; print("venv ok:", sys.prefix)' \
+"${ROOT}/venv/bin/python" -c 'import sys, app; print("venv ok:", sys.prefix)' \
   || die "venv 在 ${ROOT} 下不可用，检查是否在最终路径构建"
 
 # ---------- 9. 组装 SPK ----------

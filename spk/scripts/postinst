@@ -19,7 +19,7 @@ else
 fi
 
 # 预置前端/运行时检查：包内已带，缺失说明打包不完整
-if [ ! -x "${PKG_DIR}/.venv/bin/python" ]; then
+if [ ! -x "${PKG_DIR}/venv/bin/python" ]; then
     echo "[moviepilot] 警告：内置 Python 运行时缺失，套件可能无法启动，请检查打包产物" >&2
 fi
 if [ ! -d "${PKG_DIR}/public" ]; then

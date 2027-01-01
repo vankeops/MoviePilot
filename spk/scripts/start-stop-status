@@ -13,7 +13,7 @@ DATA_DIR="/var/packages/${PKG_NAME}/var"
 CONF_DIR="${DATA_DIR}/config"
 LOG_DIR="${CONF_DIR}/logs"
 TMP_DIR="${DATA_DIR}/tmp"
-PYTHON_BIN="${PKG_DIR}/.venv/bin/python"
+PYTHON_BIN="${PKG_DIR}/venv/bin/python"
 WEB_PORT=3000
 API_PORT=3001
 
@@ -85,7 +85,7 @@ stop_service() {
         "${PYTHON_BIN}" -m app.cli stop >> "${LOG_DIR}/package-start.log" 2>&1
     fi
     # 兜底清理残留进程（按包目录精确匹配，避免误杀）
-    pkill -f "${PKG_DIR}/.venv/bin/python -m app.main" 2>/dev/null
+    pkill -f "${PKG_DIR}/venv/bin/python -m app.main" 2>/dev/null
     pkill -f "${PKG_DIR}/.runtime/node/bin/node" 2>/dev/null
     echo "[moviepilot] 已停止"
     return 0

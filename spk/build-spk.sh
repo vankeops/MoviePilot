@@ -117,6 +117,18 @@ find "${ROOT}" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null 
 find "${ROOT}" -name '*.pyc' -delete 2>/dev/null || true
 rm -rf "${ROOT}/config/logs" "${ROOT}/config/temp" "${ROOT}/config/cache" 2>/dev/null || true
 rm -rf "${ROOT}/.git" "${ROOT}/spk" 2>/dev/null || true
+# 前端安装用的临时目录（.frontend-install-xxxx）不应随包分发
+rm -rf "${ROOT}"/.frontend-install-* 2>/dev/null || true
+# python-build-standalone 的测试套件、头文件与 man 页运行期无用，剔除可省数十 MB
+PBS_PREFIX="$(cd "$(dirname "${PBS_BIN}")/.." && pwd)"rm -rf "${PBS_PREFIX}/lib/python3.14/test" \
+       "${PBS_PREFIX}/lib/python3.14/idlelib" \
+       "${PBS_PREFIX}/include" \
+       "${PBS_PREFIX}/share/man" \
+       "${PBS_PREFIX}/lib/pkgconfig" 2>/dev/null || true
+
+# uv / npm 的下载缓存留在构建机即可，别占着盘去打包
+uv cache clean >/dev/null 2>&1 || true
+"${ROOT}/.runtime/node/bin/npm" cache clean --force >/dev/null 2>&1 || true
 
 # 关键自检：venv 解释器必须可在安装路径下解析
 "${ROOT}/venv/bin/python" -c 'import sys, app; print("venv ok:", sys.prefix)' \
@@ -125,9 +137,12 @@ rm -rf "${ROOT}/.git" "${ROOT}/spk" 2>/dev/null || true
 # ---------- 9. 组装 SPK ----------
 step "组装 SPK"
 mkdir -p "${OUT_DIR}"
-WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
+# 工作目录放在输出目录所在分区：CI 上 /tmp 与工作区常常不是同一块盘，空间不足会写失败
+WORK="${OUT_DIR}/spk-work"
+rm -rf "${WORK}"
 mkdir -p "${WORK}/scripts" "${WORK}/conf"
+du -sh "${ROOT}/venv" "${ROOT}/.runtime" "${ROOT}/public" "${ROOT}/app" 2>/dev/null || true
+df -h "${ROOT}" "${OUT_DIR}" 2>/dev/null || true
 
 cp "${SRC_DIR}/spk/scripts/"* "${WORK}/scripts/"
 chmod +x "${WORK}/scripts/"*
@@ -145,8 +160,12 @@ PY
 
 sed "s/@VERSION@/${VERSION}/; s/@ARCH@/${ARCH}/" "${SRC_DIR}/spk/INFO" > "${WORK}/INFO"
 
-# package.tgz：实际安装到 target 的内容
-tar -czf "${WORK}/package.tgz" -C "${ROOT}" .
+# package.tgz：实际安装到 target 的内容（gzip -1 换速度，套件体积以百 MB 计）
+if ! tar -C "${ROOT}" -cf - . | gzip -1 > "${WORK}/package.tgz"; then
+  df -h || true
+  du -sh "${ROOT}" || true
+  die "生成 package.tgz 失败，常见原因是磁盘空间不足"
+fi
 
 # 外层必须是未压缩 tar，且 INFO 必须为首条目
 SPK="${OUT_DIR}/moviepilot_${ARCH}_v${VERSION}.spk"
@@ -158,3 +177,6 @@ FIRST="$(tar -tf "${SPK}" | head -1)"
 [ "${FIRST}" = "INFO" ] || die "INFO 不是首条目（实际：${FIRST}）"
 
 step "完成：${SPK}（$(du -h "${SPK}" | cut -f1)）"
+
+# 中间产物很占空间，成功出包后清掉
+rm -rf "${WORK}" 2>/dev/null || true

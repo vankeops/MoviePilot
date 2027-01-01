@@ -30,7 +30,8 @@ if [ "${ARCH}" = "armv8" ]; then
 fi
 
 VERSION="$(sed -ne "s/APP_VERSION[[:space:]]*=[[:space:]]*'v\(.*\)'/\1/gp" "${SRC_DIR}/version.py" | head -1)"
-FRONTEND_VERSION="$(sed -ne "s/FRONTEND_VERSION[[:space:]]*=[[:space:]]*'v\(.*\)'/\1/gp" "${SRC_DIR}/version.py" | head -1)"
+# 前端发行 tag 带 v 前缀（releases/tags/v3.4.2），剥掉 v 会 404
+FRONTEND_VERSION="$(sed -ne "s/FRONTEND_VERSION[[:space:]]*=[[:space:]]*'\(v[^']*\)'/\1/gp" "${SRC_DIR}/version.py" | head -1)"
 [ -n "${VERSION}" ] || die "无法从 version.py 解析 APP_VERSION"
 [ -n "${FRONTEND_VERSION}" ] || die "无法从 version.py 解析 FRONTEND_VERSION"
 step "版本：后端 ${VERSION} / 前端 ${FRONTEND_VERSION} / 架构 ${ARCH}"
@@ -91,7 +92,10 @@ export npm_config_registry="${npm_config_registry:-https://registry.npmmirror.co
   --version "${FRONTEND_VERSION}" --node-version "${NODE_VERSION}" \
   --config-dir "${ROOT}/config"
 
-[ -f "${ROOT}/public/dist/version.txt" ] || die "前端安装失败：public/dist/version.txt 不存在"
+# 前端安装结果：public/ 下应有 version.txt、service.js 和已安装的 express（运行期不能再联网装）
+[ -f "${ROOT}/public/version.txt" ] || die "前端安装失败：public/version.txt 不存在"
+[ -f "${ROOT}/public/service.js" ] || die "前端安装失败：public/service.js 不存在"
+[ -d "${ROOT}/public/node_modules/express" ] || die "前端运行依赖缺失：public/node_modules/express"
 [ -d "${ROOT}/.runtime/node/bin" ] || die "Node 运行时缺失"
 NODE_BIN="$(find "${ROOT}/.runtime/node" -maxdepth 3 -name node -type f | head -1)"
 [ -n "${NODE_BIN}" ] || die "未找到 node 可执行文件"
